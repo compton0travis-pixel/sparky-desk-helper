@@ -80,5 +80,29 @@ check("Cancel button also works", "Cancelled." in chat_text().split("Running..."
 app.engine.set_path(short); say_and_wait("crop to 1:1 and convert to mkv")
 check("chain plan shown in chat", "step 2" in chat_text()); app._enter(); wait(lambda: not app.busy, 60); pump(0.3)
 check("chain finished", os.path.exists(os.path.join(T, "short_crop1x1.mkv")))
+
+# 6 (v6): reminder + alert bubbles: non-modal, no focus grab, no sound, alerts idle unless enabled
+from deskhelper import extras, reminders
+import threading
+reminders._reset(); reminders.add("ui test reminder", time.time() + 0.3); pump(1.0)
+check("reminder fires as a bubble beside Sparky (and in the chat log)", app._toast is not None and app._toast.winfo_exists() and "Reminder: ui test reminder" in chat_text())
+lbls = [w for w in app._toast.winfo_children()[0].winfo_children() if w.winfo_class() == "Label"]
+check("bubble text is the reminder", lbls and "ui test reminder" in lbls[0].cget("text"))
+check("bubble is a borderless non-modal overlay (never grabs input)", app._toast.overrideredirect() and app._toast.grab_current() is None)
+lbls[0].event_generate("<Button-1>"); pump(0.3)
+check("clicking the bubble dismisses it", not app._toast.winfo_exists())
+n0 = threading.active_count(); app.cfg["alerts"] = {"enabled": False}; app._alert_last = 0.0
+for _ in range(3):
+    app._alert_tick()
+pump(0.3)
+check("alerts OFF: the tick starts no worker thread and sends nothing", threading.active_count() <= n0 and app._alert_last == 0.0 and app.q.empty())
+seen = []; orig = extras.alert_check; extras.alert_check = lambda cfg, st, now=None: seen.append(1) or ["Heads up: your GPU is at 90 C (your limit is 85 C)."]
+app.cfg["alerts"] = {"enabled": True, "check_s": 15}; app._alert_tick(); wait(lambda: app._toast is not None and app._toast.winfo_exists() and "GPU is at 90" in chat_text(), 5); pump(0.3)
+check("alerts ON: one background look -> a Sparky bubble, not a window or toast", seen == [1] and app._toast.winfo_exists() and "GPU is at 90" in chat_text())
+app._alert_tick(); pump(0.2)
+check("alerts ON: respects check_s (no second look straight away)", seen == [1])
+extras.alert_check = orig; app.cfg["alerts"] = {"enabled": False}
+src = open(os.path.join(ROOT, "deskhelper", "ui.py"), encoding="utf-8").read()
+check("no sound anywhere in the UI", "bell(" not in src and "winsound" not in src)
 print(f"UI PASS {P} FAIL {F}")
 sys.exit(1 if F else 0)

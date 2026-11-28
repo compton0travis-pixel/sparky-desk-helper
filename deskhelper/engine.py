@@ -4,9 +4,10 @@ import random
 import re
 import threading
 
-from . import llm, paths, textread, userdata
+from . import extras, llm, paths, textread, userdata
 from .media import Cancelled, OpError, fmt_size, kind_of, probe
-from .ops import CATEGORIES, FS_OPS, JF_OPS, NO_FILE_OPS, READ_ONLY_OPS, SPEC, TOOL_OPS
+from .ops import CATEGORIES, FS_OPS, IMMEDIATE_EXTRA, JF_OPS, NO_FILE_OPS, READ_ONLY_OPS, SPEC, TOOL_OPS
+from .ops import validate
 from .parser import parse, parse_chain
 from .runner import build_jobs, run_job
 
@@ -16,6 +17,9 @@ YES_RE = re.compile(r"^(?:yes|yeah|yep|yup|sure|ok|okay|go|do it|run it|run|proc
 DECLINE_RE = re.compile(r"^(?:no|nope|nah|n|cancel|stop|abort|skip|never ?mind|forget (?:it|that)|don'?t|do not|not (?:now|that|yet|like that)|wrong|"
                         r"i don'?t (?:need|want|think)|that'?s (?:not|wrong)|no thanks|no thank you|hold on|wait|scratch that)\b", re.I)
 HINT = "I didn't catch that. Try something like 'crop to 1:1' or 'slow to half speed', or type help."
+
+
+_ABOUT_V6 = re.compile(r"\b(reminders?|timers?|alerts?|notes?)\b")      # 'cancel reminder 2' / 'stop temp alerts' are commands, not a decline
 
 
 def _miss(cfg, text, pending=False, plan_id=0, err=None):
@@ -34,6 +38,10 @@ def _miss(cfg, text, pending=False, plan_id=0, err=None):
         msg = f"I didn't catch that as a command, and the AI helper isn't available ({detail}). Type help for the built-in tools."
     return Reply(msg, "error")
 IMMEDIATE = (TOOL_OPS | JF_OPS) & READ_ONLY_OPS    # read-only helpers answer right away; nothing to confirm
+
+
+def _immediate(a):
+    return a.op in IMMEDIATE or (a.op, a.params.get("action") or ("set" if any(k in a.params for k in ("cpu_temp", "gpu_temp", "fan_pct", "cooldown_min")) else "status")) in IMMEDIATE_EXTRA
 CAT_KEYS = {"video": "Video & Shorts", "shorts": "Video & Shorts", "short": "Video & Shorts", "audio": "Audio", "sound": "Audio",
             "image": "Images", "images": "Images", "photo": "Images", "photos": "Images", "picture": "Images",
             "pdf": "Documents & PDF", "document": "Documents & PDF", "documents": "Documents & PDF", "docs": "Documents & PDF",
@@ -42,6 +50,11 @@ CAT_KEYS = {"video": "Video & Shorts", "shorts": "Video & Shorts", "short": "Vid
             "organize": "Files & folders", "search": "Files & folders", "read": "Files & folders", "paths": "Files & folders", "care": "PC care",
             "crash": "PC care", "crashes": "PC care", "shutdown": "PC care", "chromecast": "PC care",
             "pc": "My PC (read-only)", "computer": "My PC (read-only)", "system": "My PC (read-only)",
+            "drivers": "My PC (read-only)", "driver": "My PC (read-only)", "bios": "My PC (read-only)", "network": "My PC (read-only)", "nas": "My PC (read-only)",
+            "router": "My PC (read-only)", "slow": "My PC (read-only)", "alerts": "PC care", "alert": "PC care", "snapshot": "PC care", "report": "PC care",
+            "reminders": "Reminders & notes", "reminder": "Reminders & notes", "notes": "Reminders & notes", "note": "Reminders & notes", "timer": "Reminders & notes",
+            "timers": "Reminders & notes", "games": "Games", "game": "Games", "emulator": "Games", "launcher": "Games", "captures": "Files & folders",
+            "clips": "Files & folders", "obs": "Files & folders",
             "utils": "Quick utils", "util": "Quick utils", "quick": "Quick utils", "tools": None, "chat": None}
 
 
@@ -65,9 +78,9 @@ FAIL_QUIPS = ["That didn't work.", "Hit a snag.", "Couldn't finish that."]
 NEVER = [(r"\b(delete|remove|erase|trash|wipe|shred|get rid of|clean out|empty)\b", "No. I never delete or overwrite anything. I can move, copy, rename and create files, and every change shows a plan first. "
                                                                                    "(To delete, use Explorer or the Recycle Bin.)"),
          (r"\b(browse|google|the web|internet|website|online|download|email|e-mail|send (a )?message|text someone|post)\b", "No. I run fully offline and don't go online, send messages or post anything. I can check whether your internet is up ('am I online')."),
-         (r"\b(install|uninstall|registry|bios|driver|windows settings|change settings|format|partition)\b", "No. I don't install or uninstall software, edit the registry, change Windows settings or format drives. I only read PC status and manage files you point me at."),
+         (r"\b(install|uninstall|registry|windows settings|change settings|format|partition)\b|\b(update|flash|reinstall|roll ?back)\b.*\b(drivers?|bios)\b", "No. I don't install or uninstall software or drivers, edit the registry, change Windows settings or format drives. I only read PC status (including driver and BIOS versions) and manage files you point me at."),
          (r"\b(ocr|scanned|handwrit|read (an )?image|photos? of text)\b", "Not that. I can read text-based PDFs, Word (.docx) and plain text files, but I can't OCR scanned images offline."),
-         (r"\b(play|watch|stream)\b.*\b(game|steam)\b|\bplay (a )?game\b", "No. Games aren't something I control.")]
+         (r"\b(play|watch|stream)\b.*\b(game|steam)\b|\bplay (a )?game\b", "I don't play games for you, but I can launch the games and emulators you've listed in config.json (say 'launch pcsx2 with <game>'), and warn you if no controller is connected.")]
 CAVEATS = {"read_file": "PDF, Word (.docx) and text files; ask a question about one and I'll quote the best parts (no OCR for scanned pages).",
            "smart_organize": "I read each file, sort it into topic folders (type folders when there's no clear topic), show a preview, work in batches and log it so 'undo last organize' works.",
            "search_files": "By name and by what's inside; default places are Desktop, Documents and Downloads, or name a folder or drive.",
@@ -154,6 +167,8 @@ class Engine:
         self._skip_record = False
         self.last_text = ""
         self.last_monitor = ""      # latest PC readings, given to the chat model as context
+        self.await_net = False      # Sparky asked for a router/NAS path; the next message may be the answer
+        extras.register(cfg)
 
     # ---- file selection ----
     def set_path(self, p):
@@ -200,9 +215,9 @@ class Engine:
         dropped = False
         if self.pending:
             self.pending, self.shutdown_after, dropped = None, False, True
-            if (low in NO or DECLINE_RE.match(low)) and not re.search(r"\bshut ?down\b", low):
+            if (low in NO or DECLINE_RE.match(low)) and not re.search(r"\bshut ?down\b", low) and not _ABOUT_V6.search(low):
                 return Reply("Okay, cancelled. Nothing was changed.")
-        elif (low in NO or DECLINE_RE.match(low) and len(low.split()) <= 4) and not re.search(r"\bshut ?down\b", low):
+        elif (low in NO or DECLINE_RE.match(low) and len(low.split()) <= 4) and not re.search(r"\bshut ?down\b", low) and not _ABOUT_V6.search(low):
             return Reply("Okay. Nothing was waiting to run.")
         r = self._handle(t, working)
         if dropped and r is not None:
@@ -243,6 +258,16 @@ class Engine:
         mc = re.match(r"(?:chat|ask|hey sparky|sparky)\s*[:,]\s*(.+)", t, re.I | re.S)
         if mc:
             return self._chat(mc.group(1), working)
+        if self.await_net:
+            self.await_net = False
+            try:
+                tg = extras.parse_target(t.strip(" .")) if len(t) < 80 and not re.search(r"\s", t.strip()) else None
+                if tg and tg["kind"] == "host" and not re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}|[\w\-]+\.[\w.\-]+", tg["host"]):
+                    tg = None            # a bare word like 'thanks' is not an address
+            except OpError:
+                tg = None
+            if tg:
+                return self._run_now([validate({"op": "net_drive_check", "params": {"path": t.strip(" ."), "remember": True}})])
         t, want_shutdown = self._shutdown_tail(t)
         # typed paths: quoted, C:\x, "F: drive", Desktop/Downloads... The first mention that isn't a destination becomes the current file/folder.
         stripped = t
@@ -304,7 +329,7 @@ class Engine:
         if action.op not in NO_FILE_OPS and not self.path:
             return Reply("Drop a file or folder on me first (or use the File... button, or type a path like F:\\Documents).", "error")
         acts = actions if actions else [action]
-        if all(a.op in IMMEDIATE for a in acts):
+        if all(_immediate(a) for a in acts):
             r = self._run_now(acts)
             if want_shutdown:
                 r.text += "\n(I didn't shut down: that was a quick read-only answer, not a job. Say 'shut down the pc' if you want that.)"
@@ -374,6 +399,7 @@ class Engine:
             except Cancelled:
                 return Reply("Cancelled.")
             except OpError as e:
+                self.await_net = str(e).startswith(extras.NET_ASK)
                 return Reply(str(e), "error", pending=bool(self.pending), plan_id=self.plan_id)
             except Exception as ex:
                 return Reply(f"Hit a snag ({type(ex).__name__}: {ex}).", "error", pending=bool(self.pending), plan_id=self.plan_id)
@@ -386,7 +412,7 @@ class Engine:
                     text = llm.ask_doc(q, ps, self.cfg, name) + f"\n\n(From {name}; the best-matching passages are above the answer if you want to check.)"
                 except OpError:
                     pass
-        if any(a.op in ("pc_health", "pc_status", "pc_temps", "top_processes", "net_check") for a in acts):
+        if any(a.op in ("pc_health", "pc_status", "pc_temps", "top_processes", "net_check", "why_slow", "net_drive_check") for a in acts):
             self.last_monitor = text
         r = self._remember("", text, "happy")
         return r

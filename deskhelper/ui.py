@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, simpledialog
 
 from PIL import Image, ImageTk
 
-from . import __version__, llm, sprite, userdata
+from . import __version__, extras, llm, reminders, sprite, userdata
 from .dictation import Dictation
 from .engine import GREETING, NO, YES, Engine, Reply
 from .media import IS_WIN
@@ -61,6 +61,8 @@ class App:
         self._setup_tray()
         self.root.after(80, self._poll)
         self.root.after(30000, self._rolling_tick)
+        self._alert_state, self._alert_last, self._alert_busy, self._toast = {}, 0.0, False, None
+        self.root.after(8000, self._alert_tick)
         self.root.after(150, self._tick)
         self.root.after(3000, self._keep_on_top)
         self.say(GREETING)
@@ -319,6 +321,60 @@ class App:
         except Exception as ex:
             userdata.log(f"rolling log: {type(ex).__name__}")
 
+    # ---------- v6: alert bubble (reminders and temperature/fan alerts) ----------
+    def alert_bubble(self, text, state="happy", secs=14):
+        """A small non-modal bubble beside Sparky: never takes keyboard focus, no sound, no OS toast. Click it to dismiss.
+        The text is also added to the chat log so nothing is lost if you miss it."""
+        self.say(text)
+        self.set_state(state)
+        try:
+            if self._toast is not None:
+                self._toast.destroy()
+        except Exception:
+            pass
+        try:
+            w = tk.Toplevel(self.root)
+            w.overrideredirect(True)
+            w.attributes("-topmost", True)
+            w.configure(bg=XP_BLUE_DARK)
+            inner = tk.Frame(w, bg="#FFFFE1", padx=8, pady=6)
+            inner.pack(padx=2, pady=2)
+            lbl = tk.Label(inner, text=text, bg="#FFFFE1", font=FONT, wraplength=280, justify="left")
+            lbl.pack()
+            for wd in (w, inner, lbl):
+                wd.bind("<Button-1>", lambda e, w=w: w.destroy())
+            w.update_idletasks()
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            rx, ry, rw = self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width()
+            bw, bh = w.winfo_reqwidth(), w.winfo_reqheight()
+            x = max(0, min(rx + rw - bw, sw - bw))
+            y = ry - bh - 4 if ry >= bh + 8 else min(ry + self.root.winfo_height() + 4, max(0, sh - bh))
+            w.geometry(f"+{x}+{y}")
+            self._toast = w
+            w.after(secs * 1000, lambda w=w: w.winfo_exists() and w.destroy())
+        except Exception as ex:
+            userdata.log(f"alert bubble: {type(ex).__name__}")
+
+    def _alert_tick(self):
+        """Temperature/fan alerts: OFF unless config alerts.enabled is true. While off this is one dict lookup every 5 s."""
+        try:
+            ac = extras.alert_cfg(self.cfg)
+            if ac["enabled"] and not self._alert_busy and time.time() - self._alert_last >= max(15, float(ac["check_s"])):
+                self._alert_last, self._alert_busy = time.time(), True
+                threading.Thread(target=self._alert_once, daemon=True).start()
+        except Exception:
+            pass
+        self.root.after(5000, self._alert_tick)
+
+    def _alert_once(self):
+        try:
+            for m in extras.alert_check(self.cfg, self._alert_state):
+                self.q.put(("alert", m))
+        except Exception as ex:
+            userdata.log(f"alerts: {type(ex).__name__}")
+        finally:
+            self._alert_busy = False
+
     # ---------- live mini-monitor (read-only; ~2 s refresh only while the bubble is open) ----------
     MON_ROWS = (("cpu", "CPU"), ("ram", "RAM"), ("gpu", "GPU"), ("vram", "VRAM"))
 
@@ -531,13 +587,8 @@ class App:
     # ---------- queue pump ----------
     def _poll(self):
         try:
-            from . import tools
-            if tools.TIMERS:
-                for lbl in tools.pop_due_timers():
-                    self.root.bell()
-                    self.say("Timer: " + lbl)
-                    self.set_state("happy")
-                    self.open_bubble()
+            for lbl in reminders.pop_due():          # cheap: one float compare unless something is due
+                self.alert_bubble("Reminder: " + lbl, "happy")
         except Exception:
             pass
         try:
@@ -568,6 +619,8 @@ class App:
                     self.set_state(val.state)
                     acts = [("Open folder", lambda p=val.outputs[0]: self._open_folder(p), False)] if val.outputs and IS_WIN else None
                     self.say(val.text, actions=acts)
+                elif kind == "alert":
+                    self.alert_bubble(val, "error")
                 elif kind == "mon":
                     self._mon_draw(val)
                 elif kind == "progress":

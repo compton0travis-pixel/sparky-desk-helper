@@ -116,7 +116,11 @@ def parse_chain(text, kind=None):
         acts.append(a)
         if a and a.op == "make_folder":
             last_folder = a.params["path"]
-    return acts if all(acts) else None
+    if not all(acts):
+        return None
+    if all(a.op == "capture_organize" for a in acts):      # 'organize my captures and gather the shorts' is one job, not two
+        return None
+    return acts
 
 
 def _parse(t, kind):
@@ -516,10 +520,164 @@ def _parse_files(t, kind, A):
     return None
 
 
+# ---------------- v6: slow/loud/hot, alerts, snapshot, captures, network drive, reminders/notes, games, drivers ----------------
+_CRASHY = r"\b(crash\w*|restart\w*|reboot\w*|shut\w* off|power\w* off|bsod|blue screen)\b"
+_PCW = r"(?:pc|computer|system|machine|laptop|rig)"
+_BAD = r"(?:slow|laggy|lagging|hot|warm|loud|noisy|sluggish|overheat\w*|stutter\w*|freezing|spinning|roaring|screaming)"
+_CAPN = r"(?:captures?|clips?|recordings?|gameplay|shadow ?play|\bobs\b|game ?bar|game clips|screenshots?|shorts? candidates?|highlights?)"
+_TVW = r"\b(tv|television|chromecast|living room|jellyfin)\b"
+
+
+def _num_after(t, words, lo=20, hi=130):
+    m = re.search(r"\b(?:" + words + r")\b[^\d]{0,32}?(\d{2,3})(?:\s*(?:degrees|deg|c|celsius|%|percent))?\b", t)
+    if m and lo <= int(m.group(1)) <= hi:
+        return int(m.group(1))
+    return None
+
+
+def _parse_v6(t, kind, A):
+    from . import extras, reminders
+    o = _o()
+    ol = o.lower()
+    # 1. why is my PC slow / loud / hot -> one sentence
+    if not re.search(_CRASHY, t) and (
+            re.search(r"\bwhy\b.*\b(" + _PCW + r"|everything|game|games|it|fans?)\b.*\b" + _BAD + r"\b", t)
+            or re.search(r"\b(?:is|are|feels?|keeps?|running|getting|so|too)\s+(?:my\s+)?(?:" + _PCW + r")\b.*\b" + _BAD + r"\b|\b" + _PCW + r"\b.*\b(?:is|feels|keeps|running|getting|so|too)\b.*\b" + _BAD + r"\b", t)
+            or re.search(r"\bwhat'?s (slowing|heating|wrong with)\b.*\b" + _PCW + r"\b|\bwhy is everything (so )?slow\b|\bfans?\b.*\b(so loud|too loud|are loud|is loud|loud|noisy)\b", t)):
+        return A("why_slow")
+    # 2. temperature / fan alerts
+    if re.search(r"\b(temp(erature)?s?|fans?|heat|thermal|overheat\w*)\b.*\balerts?\b|\balerts?\b.*\b(temp(erature)?s?|fans?|heat|thermal|hot|overheat\w*)\b"
+                 r"|\balert me\b.*\b(hot|temp\w*|degrees|celsius|\d+ ?c\b|gpu|cpu|fan)", t):
+        p = {}
+        for key, words in (("cpu_temp", "cpu|processor"), ("gpu_temp", "gpu|graphics|video card")):
+            v = _num_after(t, words)
+            if v:
+                p[key] = v
+        v = _num_after(t, "fan|fans", 20, 100)
+        if v:
+            p["fan_pct"] = v
+        if not any(k in p for k in ("cpu_temp", "gpu_temp", "fan_pct")):
+            m = re.search(r"\b(?:hits?|reaches|gets?|goes|above|over|passes|exceeds)\s+(?:to\s+)?(\d{2,3})\b", t)
+            if m and 40 <= int(m.group(1)) <= 110 and not re.search(r"\bfans?\b", t):
+                if not re.search(r"\bgpu|graphics\b", t):
+                    p["cpu_temp"] = int(m.group(1))
+                if not re.search(r"\bcpu|processor\b", t):
+                    p["gpu_temp"] = int(m.group(1))
+        m = re.search(r"\b(?:every|cooldown|at most once every)\s+(\d{1,3})\s*(?:min|mins|minutes)\b", t)
+        if m:
+            p["cooldown_min"] = int(m.group(1))
+        if re.search(r"\b(turn off|disable|stop|switch off|no more|shut off|cancel)\b", t) and not re.search(r"\balert me\b", t):
+            p["action"] = "off"
+        elif re.search(r"\b(turn on|enable|start|switch on|activate|alert me)\b", t):
+            p["action"] = "on"
+        elif not any(k in p for k in ("cpu_temp", "gpu_temp", "fan_pct", "cooldown_min")):
+            p["action"] = "status"
+        return A("alerts", **p)
+    # 4. one-file PC snapshot
+    if (re.search(r"\bsnapshot\b", t) and re.search(r"\b(pc|computer|system|machine|specs?|my|sparky)\b", t)) or \
+            re.search(r"\b(save|export|write|create|generate|make|dump)\b.*\b(pc|computer|system)\b.*\b(specs?|report|info|information)\b|"
+                      r"\b(save|export|write|dump)\b.*\b(my )?specs?\b.*\b(file|desktop|text|txt)\b", t):
+        return A("pc_snapshot")
+    # 11. capture & clip organizer
+    if re.search(r"\b(organi[sz]e|sort|tidy|tidy up|clean up|gather|collect|group|file|arrange)\b", t) and re.search(_CAPN, t) \
+            and not re.search(r"\b(make|cut|trim|turn|convert|export)\b.*\bshort\b(?! candidates)", t):
+        p = {}
+        fp = _found()
+        if fp:
+            p["path"] = fp[0][1]
+        if re.search(r"shorts? candidates?|\b(gather|collect|find|pull)\b.*\bshorts?\b", t) and not re.search(r"\b(by game|sort|organi[sz]e)\b", t):
+            p["what"] = "shorts"
+        elif re.search(r"\bwithout (the )?shorts\b|\b(just|only) by game\b|\bno shorts\b", t):
+            p["what"] = "sort"
+        return A("capture_organize", **p)
+    # 18. router / network drive
+    if re.search(r"\b(check|test|ping|is|how'?s|status of|reach|see if)\b.*\b(router|nas|network (drive|share|folder|storage|location|disk)|mapped drive|smb share|file server)\b"
+                 r"|\bhow much (space|storage)\b.*\b(nas|router|network (drive|share)|mapped drive)\b|\b(nas|router|network drive|mapped drive)\b.*\b(up|online|reachable|working|alive|down|free space|space left)\b", t):
+        p = {}
+        m = re.search(r"\\\\[^\s\"'<>|?*]+", o) or re.search(r"\b((?:\d{1,3}\.){3}\d{1,3})\b", o) or re.search(r"(?<![A-Za-z0-9])([A-Za-z]):(?![\w])", o) \
+            or re.search(r"\b([A-Za-z]) drive\b", o)
+        if m:
+            p["path"] = m.group(m.lastindex or 0).rstrip(".,;)")
+            if re.fullmatch(r"[A-Za-z]", p["path"]):
+                p["path"] += ":"
+        if re.search(r"\b(remember|save (it|that|this)|keep (it|that)|store (it|that))\b", t):
+            p["remember"] = True
+        return A("net_drive_check", **p)
+    # 19. reminders
+    if re.search(r"\b(show|list|what|which|any|see|view|do i have)\b.*\b(my |the |all )?(reminders?|timers?)\b|^\s*(my )?(reminders?|timers?)\s*$", t):
+        return A("reminder", action="list")
+    if re.search(r"\b(cancel|delete|remove|drop|forget|clear|stop)\b.*\b(reminders?|timers?)\b", t):
+        p = {"action": "cancel"}
+        m = re.search(r"(?:number|no\.?|#|reminder|timer)\s*(\d{1,2})\b", t)
+        if m:
+            p["n"] = int(m.group(1))
+        elif re.search(r"\b(all|every|everything)\b", t):
+            p["all"] = True
+        else:
+            m = re.search(r"\b(?:about|for|to)\s+(.+)$", ol)
+            if not m:
+                return A("reminder", action="cancel")
+            p["text"] = m.group(1)[:120]
+        return A("reminder", **p)
+    if re.search(r"\b(remind me|set (?:a |an )?reminder|reminder)\b", t) and not re.search(r"\bin\s+(?:about\s+|around\s+|like\s+)?\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", t):
+        mc = re.search(r"\b(?:at|by|around|for)\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?![\d:])", o, re.I)
+        if mc and (mc.group(2) or mc.group(3) or re.search(r"\bat\s+\d", mc.group(0), re.I)):
+            ampm = (mc.group(3) or "").lower().replace(".", "")[:2] or None
+            day = "tomorrow" if re.search(r"\btomorrow\b", ol) else None
+            if re.search(r"\btonight\b", ol) and not ampm and 1 <= int(mc.group(1)) <= 11:
+                ampm = "pm"
+            try:
+                due = reminders.resolve_clock(int(mc.group(1)), int(mc.group(2) or 0), ampm, day)
+            except Exception:
+                return None
+            txt = o[:mc.start()] + " " + o[mc.end():]
+            txt = re.sub(r"\b(?:please |can you |could you )?(?:remind me|set (?:a |an )?reminder|reminder)\b|\b(?:tomorrow|today|tonight|this (?:morning|afternoon|evening))\b", " ", txt, flags=re.I)
+            txt = re.sub(r"^[\s:,\-]*(?:to|that|about)\s+", "", re.sub(r"\s+", " ", txt).strip(" :,-."), flags=re.I).strip(" :,-.")
+            at = __import__("datetime").datetime.fromtimestamp(due).strftime("%Y-%m-%d %H:%M")
+            return A("reminder", action="add", at=at, **({"text": txt[:120]} if txt else {"text": "Reminder"}))
+    # 19. quick notes (JSON). 'add a note: ...' still goes to the Sparky Notes text file (v5).
+    m = re.search(r"(?:^|\b)(?:quick note|note to self)(?: that| saying| says)?\s*[:,\-]?\s*(.+)$|\bjot (?:this |that )?down\b\s*[:,\-]?\s*(.+)$|^\s*remember (?:that|to)\s+(.+)$", o, re.I)
+    if m and not re.search(r"^\s*(show|list|search|find|what)\b", o, re.I):
+        txt = next(g for g in m.groups() if g).strip(" .")
+        if re.fullmatch(r"(?:me )?(?:please)?", txt.lower()):
+            return None
+        return A("quick_note", action="add", text=txt[:500])
+    if re.search(r"\b(show|list|what are|see|read|open|give me)\b.*\b(my )?(quick )?notes\b", t) and not re.search(r"\b(file|txt|document|folder|desktop|documents)\b", t) and not _found():
+        m = re.search(r"\b(?:notes?)\s+(?:about|on|for)\s+(.+)$", ol)
+        return A("quick_note", action="search", query=m.group(1)[:80]) if m else A("quick_note", action="list")
+    if re.search(r"\b(search|find|look)\b.*\b(my |quick )notes\b", t):
+        m = re.search(r"\bnotes?\s+(?:for|about|on)\s+(.+)$|\b(?:for|about)\s+(.+?)\s+in (?:my )?(?:quick )?notes\b", ol)
+        q = next((g for g in m.groups() if g), None) if m else None
+        return A("quick_note", action="search", query=q[:80]) if q else A("quick_note", action="list")
+    # 22. game & emulator launcher (names come from config + built-in emulator names)
+    emus, games = extras.known_names()
+    known = emus | games
+    for rx in (r"^(?:please )?(?:launch|start|run|open|boot|fire up|load)\s+(?:up )?(?:the |my )?(?P<emu>[\w.\- ]+?)\s+(?:with|using|and (?:load|play|run|open|start)|loading|running|playing)\s+(?P<game>.+)$",
+               r"^(?:please )?(?:play|launch|start|run|open|boot)\s+(?:the |my )?(?P<game>.+?)\s+(?:on|in|with|using|through)\s+(?:the |my )?(?P<emu>[\w.\-]+)$",
+               r"^(?:please )?(?:launch|start|run|open|play|boot|fire up)\s+(?:the |my )?(?:game |emulator )?(?P<emu>[\w.\- ]+?)$"):
+        m = re.match(rx, o, re.I)
+        if m and m.group("emu").strip().lower() in known and not re.search(_TVW, ol):
+            p = {"name": m.group("emu").strip()}
+            if "game" in m.groupdict() and m.group("game"):
+                p["game"] = m.group("game").strip(" .\"'")[:100]
+            return A("game_launch", **p)
+    # 25. driver / BIOS / Windows build inventory
+    if not re.search(r"\b(install|uninstall|download|flash|roll ?back|reinstall)\b|\bupdate (my|the|all)\b", t) or re.search(r"\b(latest|newest|up to date|current)\b", t):
+        if re.search(r"\b(list|show|what|which|check|see|read|view|tell me|give me|get)\b.*\b(drivers?|bios|chipset|firmware|windows (build|version))\b"
+                     r"|\bdriver (versions?|inventory|list)\b|\bwhat version (of|is)\b.*\b(driver|bios|windows|chipset)\b"
+                     r"|\b(do i have|is my|are my)\b.*\b(latest|newest|up to date|current|old|outdated)\b.*\b(drivers?|bios|chipset)\b"
+                     r"|\b(is|are)\b.*\b(drivers?|bios|chipset)\b.*\b(latest|newest|up to date|current|old|outdated)\b", t):
+            return A("driver_inventory")
+    return None
+
+
 def _parse_tools(t, kind, A):
     s = t.strip()
     pdfish = kind == "pdf" or re.search(r"\bpdfs?\b", t)
     libish = re.search(r"\b(films?|movies?|library|jellyfin)\b", t)
+    r = _parse_v6(t, kind, A)
+    if r:
+        return r
     r = _parse_files(t, kind, A)
     if r:
         return r

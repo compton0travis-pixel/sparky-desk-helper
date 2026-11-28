@@ -284,6 +284,37 @@ MOVING_OPS |= {"smart_organize", "undo_organize", "move", "copy", "rename"}
 # ops that can be chained into one multi-step plan with a single preview
 COMPOSABLE_OPS = {"make_folder", "copy", "move", "rename", "write_text_file", "append_note", "open_path", "launch_app", "smart_organize"}
 
+# ---------------- v6 abilities (logic in extras.py / reminders.py) ----------------
+CLOCK_AT = r"(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}"      # 'HH:MM' (next time it is that) or 'YYYY-MM-DD HH:MM'
+X6 = {
+    "why_slow": ({"none"}, {}, "why is the PC slow, loud or hot: one sentence naming the top CPU/RAM/GPU/disk culprit and what to do (read-only)"),
+    "alerts": ({"none"}, {"action": (E({"on", "off", "status", "set"}, "action"), False, None), "cpu_temp": (N(40, 110, "cpu_temp"), False, None),
+                          "gpu_temp": (N(40, 110, "gpu_temp"), False, None), "fan_pct": (N(20, 100, "fan_pct"), False, None),
+                          "cooldown_min": (I(1, 240, "cooldown_min"), False, None)},
+               "temperature and fan alerts as a small Sparky bubble (no popup, no sound); OFF by default; set limits and turn on/off"),
+    "pc_snapshot": ({"none"}, {}, "save one text report on the Desktop: specs, Windows build, BIOS, GPU driver, temps, disk usage, recent Event Viewer errors"),
+    "capture_organize": ({"none"}, {"path": (PATHP(), False, None), "what": (E({"all", "sort", "shorts"}, "what"), False, "all")},
+                         "sort OBS / ShadowPlay / Game Bar captures by game and date and gather Shorts candidates into one folder (preview, undoable)"),
+    "net_drive_check": ({"none"}, {"path": (PATHP(), False, None), "remember": (B, False, False)},
+                        "is the router / NAS / network drive reachable and how much space is free (UNC path, mapped drive or address; read-only)"),
+    "reminder": ({"none"}, {"action": (E({"add", "list", "cancel"}, "action"), False, "add"), "text": (S(120, None, "text"), False, None),
+                            "seconds": (N(1, 31536000, "seconds"), False, None), "at": (S(16, CLOCK_AT, "at"), False, None), "day": (E({"today", "tomorrow"}, "day"), False, None),
+                            "n": (I(1, 50, "n"), False, None), "all": (B, False, False)},
+                 "reminders kept across restarts (bubble only, no sound): add at a clock time or after a delay, list, cancel"),
+    "quick_note": ({"none"}, {"action": (E({"add", "list", "search"}, "action"), False, "add"), "text": (S(500, None, "text"), False, None),
+                              "query": (S(80, None, "query"), False, None)}, "quick notes kept in a local JSON file: add, list, search"),
+    "game_launch": ({"none"}, {"name": (S(60, None, "name"), True, None), "game": (S(100, None, "game"), False, None)},
+                    "launch a game or emulator from your configured list, e.g. PCSX2 with a game; warns if no controller is connected"),
+    "driver_inventory": ({"none"}, {}, "read-only list of GPU/chipset/other driver versions, BIOS and Windows build (offline: never says 'latest')"),
+}
+SPEC.update(X6)
+FS_OPS |= set(X6)
+TOOL_OPS |= set(X6)
+NO_FILE_OPS |= set(X6)
+READ_ONLY_OPS |= {"why_slow", "net_drive_check", "reminder", "quick_note", "driver_inventory"}
+MOVING_OPS |= {"capture_organize"}
+IMMEDIATE_EXTRA = {("alerts", "status")}      # an alerts status question is a read; changing the limits or on/off asks first
+
 CATEGORIES = {
     "Video & Shorts": [("shorts", "make a short from 0:10-0:40"), ("frame", "grab a frame at 0:12"), ("mute", "remove the audio"),
                        ("concat", "join these videos"), ("remux_chromecast", "make a chromecast copy"),
@@ -312,10 +343,12 @@ CATEGORIES = {
                                  ("play_on_device", "play something on the TV (AI helper composes this)"),
                                  ("control_device", "pause the TV / seek to 35 minutes"),
                                  ("open_jellyfin", "open jellyfin")],
-    "PC care": [("crash_explain", "why did my pc crash / shut off"), ("rolling_log", "turn on the rolling log (off by default)"),
+    "PC care": [("alerts", "turn on temp alerts / alert me when the gpu hits 80 (off by default)"), ("pc_snapshot", "save a pc snapshot report to my desktop"),
+                ("crash_explain", "why did my pc crash / shut off"), ("rolling_log", "turn on the rolling log (off by default)"),
                      ("cast_check", "will this play on the chromecast"), ("shutdown_pc", "shut down when this is done (asks first)"),
                      ("abort_shutdown", "abort shutdown")],
-    "My PC (read-only)": [("pc_health", "how's my PC doing / what's using my GPU / per-core CPU / drive health / network speed"),
+    "My PC (read-only)": [("why_slow", "why is my pc slow / loud / hot"), ("driver_inventory", "show my driver and bios versions"),
+                          ("net_drive_check", "check my nas / router / Z: drive"), ("pc_health", "how's my PC doing / what's using my GPU / per-core CPU / drive health / network speed"),
                           ("pc_status", "pc status"), ("pc_temps", "how hot is my gpu"), ("kernel_power", "kernel power 41 count last 30 days"),
                           ("temp_files", "how big are my temp files"), ("top_processes", "what's using my memory"),
                           ("net_check", "am I online")],
@@ -325,11 +358,14 @@ CATEGORIES = {
                             ("move", "move it to F:\\Backup"), ("rename", "rename it to Budget"), ("write_text_file", "write a note called ideas saying ..."),
                             ("append_note", "add a note: call the bank"), ("save_transcript", "save our chat to my desktop"),
                             ("open_path", "open my downloads"), ("launch_app", "open notepad"), ("drive_usage", "how full are my drives / what's taking space on F:")],
-    "Quick utils": [("calc", "15% of 240 / 12*7"), ("units", "5 miles to km / 72 f to c"), ("timer", "remind me in 10 minutes to stretch"),
-                    ("clock", "what time is it / days until 2026-12-25"), ("random", "flip a coin / roll d20 / make a password")],
+    "Reminders & notes": [("reminder", "remind me at 5pm to call mom / show my reminders / cancel reminder 2"), ("timer", "remind me in 10 minutes to stretch"),
+                          ("quick_note", "quick note: call the bank / show my notes")],
+    "Games": [("game_launch", "launch pcsx2 with god of war / play <a game from your list> (warns if no controller)")],
+    "Quick utils": [("calc", "15% of 240 / 12*7"), ("units", "5 miles to km / 72 f to c"), ("clock", "what time is it / days until 2026-12-25"), ("random", "flip a coin / roll d20 / make a password")],
 }
 
 CATEGORIES["Files & folders"] += CATEGORIES.pop("Folders & files")
+CATEGORIES["Files & folders"].append(("capture_organize", "organize my game captures by game and date / gather my shorts candidates"))
 
 
 # ---------------- Jellyfin remote (LLM-composed primitives) ----------------
@@ -412,6 +448,12 @@ def validate(obj, source="model"):
         raise ValidationError("end must be after start")
     if op == "gif" and "end" in params and params["end"] - params.get("start", 0) > 60:
         raise ValidationError("GIFs longer than 60 seconds get huge; pick a shorter range")
+    if op == "reminder" and params["action"] == "add" and "at" not in params and "seconds" not in params:
+        raise ValidationError("a reminder needs a time: 'at' (HH:MM) or 'seconds'")
+    if op == "quick_note" and params["action"] == "add" and "text" not in params:
+        raise ValidationError("a quick note needs text")
+    if op == "quick_note" and params["action"] == "search" and "query" not in params and "text" not in params:
+        raise ValidationError("a note search needs a query")
     only = None
     if obj.get("only"):
         lst = obj["only"] if isinstance(obj["only"], list) else [obj["only"]]

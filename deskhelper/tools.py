@@ -23,7 +23,7 @@ from .media import IS_WIN, OpError, ext_of, even, fmt_size, fmt_time, kind_of, p
 from .runner import Job, _acodec, _flatten, _save_image, _vcodec
 
 MAX_FILES = 5000
-TIMERS = []                    # (due_epoch, label)
+TIMERS = []                    # unused since v6 (timers live in reminders.json); kept so old callers don't break
 _tlock = threading.Lock()
 
 
@@ -32,12 +32,9 @@ def _job(path, action, out, summary, runner, details=None, moves=None):
 
 
 def pop_due_timers(now=None):
-    now = now or time.time()
-    with _tlock:
-        due = [t for t in TIMERS if t[0] <= now]
-        for t in due:
-            TIMERS.remove(t)
-    return [lbl for _, lbl in due]
+    """Labels of timers/reminders that are due (they live in reminders.json, so they survive restarts)."""
+    from . import reminders
+    return reminders.pop_due(now)
 
 
 def _need_pdf():
@@ -1029,13 +1026,11 @@ def _run_units(job, cfg, progress, cancel):
 
 
 def _run_timer(job, cfg, progress, cancel):
+    from . import reminders
     p = job.action.params
-    with _tlock:
-        if len(TIMERS) >= 20:
-            raise OpError("That's a lot of timers already (20).")
-        TIMERS.append((time.time() + p["seconds"], p.get("label", "Time's up!")))
+    reminders.add(p.get("label", "Time's up!"), time.time() + p["seconds"], kind="timer")
     s = int(p["seconds"])
-    return f"Timer set for {fmt_time(s) if s >= 60 else str(s) + ' s'}" + (f" ({p['label']})" if "label" in p else "") + ". I'll tell you when it's done."
+    return f"Timer set for {fmt_time(s) if s >= 60 else str(s) + ' s'}" + (f" ({p['label']})" if "label" in p else "") + ". I'll show a bubble when it's done (no sound), even if I'm restarted."
 
 
 def _run_clock(job, cfg, progress, cancel):

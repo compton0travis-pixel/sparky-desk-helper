@@ -30,6 +30,26 @@ DEFAULTS = {
         "drives": [],            # empty = auto-detect attached drives (drive_space)
         "protected": ["music", "original audio"],
     },
+    "alerts": {                  # temperature / fan alerts: OFF by default (no popups unless you turn them on)
+        "enabled": False,        # 'turn on temp alerts' in chat, or set true here
+        "cpu_temp": 90,          # C (CPU temp needs LibreHardwareMonitor running)
+        "gpu_temp": 85,          # C
+        "fan_pct": 95,           # GPU fan %
+        "cooldown_min": 20,      # one bubble per kind at most this often
+        "check_s": 60,           # how often to look while enabled
+    },
+    "captures": {                # capture & clip organizer
+        "dirs": [],              # capture folders (OBS / ShadowPlay / Game Bar); blank = Videos\\Captures if it exists
+        "sorted_folder": "By Game",
+        "shorts_folder": "Shorts Candidates",
+        "shorts_max_s": 60,      # videos up to this long count as Shorts candidates
+    },
+    "network_drive": "",         # router / NAS to check: "\\\\NAS\\media", "Z:" or "192.168.1.1" (blank = Sparky asks)
+    "games": {                   # game & emulator launcher (only what you list here can be launched)
+        "controller_check": True,
+        "emulators": {},         # "pcsx2": {"exe": "C:\\Emus\\pcsx2-qt.exe", "args": ["-batch", "{game}"], "games_dir": "D:\\Games\\PS2"}
+        "list": {},              # "halo": {"exe": "C:\\Games\\Halo\\halo.exe"}  or  {"emulator": "pcsx2", "file": "D:\\Games\\PS2\\gow.iso"}
+    },
     "dictation": {
         "enabled": True,
         "model": "base.en",     # tiny.en / base.en / tiny / base

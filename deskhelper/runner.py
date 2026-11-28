@@ -263,11 +263,11 @@ def build_jobs(path, action, cfg):
             raise OpError("Jellyfin jobs can't be mixed with file jobs; do them one at a time.")
         return jellyfin.build_jobs(full, cfg)
     if any(a.op in FS_OPS for a in full):
-        from . import fsops, sysops
+        from . import extras, fsops, sysops
         if len(full) > 1 and not all(a.op in COMPOSABLE_OPS for a in full):
             raise OpError("Those steps can't go in one plan (reading and system steps run on their own). Do them one at a time.")
         ctx = fsops.Ctx(path, cfg)
-        mk = {**fsops.MAKERS, **sysops.MAKERS}
+        mk = {**fsops.MAKERS, **sysops.MAKERS, **extras.MAKERS}
         return [mk[a.op](path, a, cfg, ctx) for a in full], notes
     if action.op in NO_FILE_OPS:
         return [(tools if action.op in TOOL_OPS else library).make_job(None, action, cfg)], notes

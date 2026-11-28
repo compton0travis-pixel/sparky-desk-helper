@@ -743,7 +743,7 @@ def t_tools():
     r = eng.Engine(dict(cfg, use_llm=False)).handle("chat: hello"); check("chat without model: friendly", "turned off" in r.text)
     # --- PC monitoring (read-only, conversational) ---
     from deskhelper import monitor
-    M = [("how's my pc doing", "all"), ("why is my pc slow", "why"), ("why is my pc running hot", "why"), ("what's using my gpu", "gpu"), ("gpu usage", "gpu"), ("cpu usage per core", "cpu"),
+    M = [("how's my pc doing", "all"), ("what's using my gpu", "gpu"), ("gpu usage", "gpu"), ("cpu usage per core", "cpu"),
          ("is my cpu maxed out", "cpu"), ("how much ram do i have left", "ram"), ("drive health", "disks"), ("are my drives healthy", "disks"),
          ("what is my network speed", "network"), ("ping", "network"), ("uptime", "uptime")]
     bad = [(t, w, a.params.get("what") if a else None) for t, w in M for a in [parse(t)] if not a or a.op != "pc_health" or a.params["what"] != w]
@@ -784,7 +784,7 @@ def t_tools():
     r = e.handle("is the graphics thing being hammered by anything weird"); check("LLM maps odd phrasing to pc_health", "GPU" in r.text and not r.pending, r.text[:100])
     srv.shutdown()
 
-    check("tool op count", len(TOOL_OPS) == 59 and len(SPEC) == 86, f"{len(TOOL_OPS)} {len(SPEC)}")
+    check("tool op count", len(TOOL_OPS) == 68 and len(SPEC) == 95, f"{len(TOOL_OPS)} {len(SPEC)}")
 
 
 
@@ -1127,7 +1127,10 @@ def t_v5():
     check("empty chat -> honest", "nothing to save" in eng.Engine(cn).handle("save the conversation").text)
 
     # ---- PC care: why slow/hot, crash explainer, rolling log, chromecast, shutdown ----
-    r = eng.Engine(cn).handle("why is my pc slow"); check("'why is my PC slow' = verdict + causes + readings", "Full readings" in r.text and ("Nothing obvious" in r.text or "Here's what I can see" in r.text), r.text[:200])
+    check("v6: 'why is my pc slow/hot' now routes to the one-sentence why_slow (the long report is still pc_health why)", parse("why is my pc slow").op == "why_slow" and parse("why is my pc running hot").op == "why_slow")
+    r = eng.Engine(cn).handle("how's my pc doing"); check("full readings report is still there", "CPU" in r.text and not r.pending, r.text[:200])
+    import deskhelper.monitor as _m
+    check("monitor.report('why') (long form) still works", "Full readings" in _m.report("why"))
     ev = ("2026-11-20T03:12:00|41|Microsoft-Windows-Kernel-Power|0|The system has rebooted without cleanly shutting down\n"
           "2026-11-20T03:09:30|4101|Display|| Display driver nvlddmkm stopped responding and has successfully recovered\n"
           "2026-11-22T22:40:00|41|Microsoft-Windows-Kernel-Power|116|reboot\n2026-11-22T22:40:30|1001|Microsoft-Windows-WER-SystemErrorReporting||bugcheck 0x116\n"
@@ -1178,11 +1181,396 @@ def t_v5():
     check("  failed job -> no shutdown", not calls and r.state == "error", r.text + str(calls))
     srv.shutdown()
 
+# ---------- v6: eight new abilities ----------
+def t_v6():
+    import datetime, socket
+    from deskhelper import extras, reminders, fsops, monitor, paths, sysops, tools
+    from deskhelper.config import load_config as _lc
+    from deskhelper.ops import SPEC as SP, IMMEDIATE_EXTRA
+    home = tempfile.mkdtemp(prefix="dh_home6_")
+    os.environ["HOME"] = os.environ["USERPROFILE"] = home
+    os.environ["DESKHELPER_HOME"] = os.path.join(home, "dh_data"); os.makedirs(os.environ["DESKHELPER_HOME"])
+    reminders._reset()
+    for d in ("Desktop", "Videos/Captures", "Documents"):
+        os.makedirs(os.path.join(home, d))
+    appdir = os.path.join(home, "app"); os.makedirs(appdir)
+    c6 = dict(_lc(appdir), use_llm=False); c6["_app_dir"] = appdir
+    c6["library"] = dict(cfg["library"])
+    srv = HTTPServer(("127.0.0.1", 0), OL); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cl = dict(c6, use_llm=True, ollama_url=f"http://127.0.0.1:{srv.server_port}", ollama_autostart=False)
+    E = lambda c=c6: eng.Engine(c)
+    ops_of = lambda text: (lambda a: (a.op, a.params) if a else None)(parse(text))
+
+    # ---- registry / help / immediate-vs-plan ----
+    NEW = ["why_slow", "alerts", "pc_snapshot", "capture_organize", "net_drive_check", "reminder", "quick_note", "game_launch", "driver_inventory"]
+    check("v6: all new ops are in the whitelist with help text", all(o in SP and SP[o][2] for o in NEW))
+    h = E().handle("help").text
+    check("v6: help lists the new abilities", all(w in h for w in ("why slow", "alerts", "pc snapshot", "capture organize", "net drive check", "reminder", "quick note", "game launch", "driver inventory")), h)
+    check("v6: category help (games / notes / drivers / alerts)", "launch pcsx2" in E().handle("help games").text and "quick note" in E().handle("help notes").text
+          and "driver" in E().handle("help drivers").text and "temp alerts" in E().handle("help alerts").text)
+    r = E().handle("can you check my drivers"); check("v6: 'can you check my drivers' is a yes now (not the old 'No')", r.text.startswith("Yes") and "driver inventory" in r.text, r.text[:160])
+    r = E().handle("can you install drivers"); check("v6: still refuses installing drivers", r.text.startswith("No"), r.text[:120])
+    r = E().handle("can you launch games"); check("v6: 'can you launch games' explains the launcher", "game launch" in r.text and "controller" in r.text, r.text[:300])
+    p = E().handle("can you tell me why my pc is slow"); check("v6: capability question answered from the registry", p.text.startswith("Yes") or "why slow" in p.text.lower(), p.text[:120])
+
+    # ================= 1. why is my PC slow / loud / hot =================
+    P = lambda **k: {"cpu": 10, "ram_pct": 30, "ram_used": 4e9, "ram_total": 16e9, "procs": {}, "gpus": [], "gpu_procs": [], "cpu_temp": None, **k}
+    one = lambda x: "\n" not in x and x.endswith(".") and x.count(". ") == 0
+    s1 = extras.why_sentence(P(cpu=92, procs={"chrome.exe": {"cpu": 61, "ram": 2e9, "io": 0}, "System Idle Process": {"cpu": 99, "ram": 0, "io": 0}, "code.exe": {"cpu": 5, "ram": 1e9, "io": 0}}))
+    check("why: CPU hog is named, in one sentence with a suggestion (idle process ignored)", "chrome" in s1 and "CPU" in s1 and one(s1) and "close" in s1 and "Idle" not in s1, s1)
+    s2 = extras.why_sentence(P(ram_pct=94, procs={"firefox.exe": {"cpu": 2, "ram": 6e9, "io": 0}}))
+    check("why: RAM culprit", "firefox" in s2 and "memory" in s2 and one(s2), s2)
+    s3 = extras.why_sentence(P(gpus=[{"util": 98, "temp": 70, "fan": 50}], gpu_procs=[(1, "C:\\Games\\game.exe", 4000.0)]))
+    check("why: GPU culprit process from nvidia-smi", "game" in s3 and "GPU" in s3 and one(s3), s3)
+    s3b = extras.why_sentence(P(gpus=[{"util": 98, "temp": 70, "fan": 50}]))
+    check("why: GPU busy but app unknown is said honestly", "doesn't tell me which app" in s3b and one(s3b), s3b)
+    s4 = extras.why_sentence(P(procs={"7z.exe": {"cpu": 3, "ram": 1e8, "io": 120e6}}))
+    check("why: disk culprit", "7z" in s4 and "drives" in s4 and one(s4), s4)
+    s5 = extras.why_sentence(P(gpus=[{"util": 40, "temp": 88, "fan": 97}], procs={"render.exe": {"cpu": 30, "ram": 1e9, "io": 0}}))
+    check("why: hot and loud names temp, fan and the busy process", "hot and loud" in s5 and "88" in s5 and "97%" in s5 and "render" in s5 and "airflow" in s5 and one(s5), s5)
+    s6 = extras.why_sentence(P())
+    check("why: nothing stands out is honest, still one sentence", s6.startswith("Nothing stands out") and one(s6.replace("; ", " ")) and "\n" not in s6, s6)
+    check("why: rule parser routes slow/loud/hot phrasings", all(ops_of(x) and ops_of(x)[0] == "why_slow" for x in
+          ["why is my pc slow", "why is my pc so loud", "why are my fans so loud", "why is my computer running hot", "my pc is so slow", "what's slowing down my pc", "is my pc too hot"]), str([x for x in ["why is my pc slow", "why is my pc so loud", "why are my fans so loud"] if not parse(x)]))
+    check("why: crash questions and temp reads keep their own tools", parse("why did my pc crash").op != "why_slow" and parse("how hot is my gpu").op == "pc_temps")
+    orig = extras.gather_why
+    extras.gather_why = lambda: P(cpu=88, procs={"obs64.exe": {"cpu": 70, "ram": 1e9, "io": 0}})
+    r = E().handle("why is my pc slow"); check("why: engine answers right away with the sentence (no plan, no confirm)", not r.pending and "obs64" in r.text and "\n" not in r.text.strip(), r.text)
+    extras.gather_why = orig
+    t0 = time.time(); real = extras.why_sentence(extras.gather_why()); dt = time.time() - t0
+    check("why: real sampling on this box works, one sentence, quick", real and "\n" not in real and dt < 6, f"{dt:.1f}s {real}")
+
+    # ================= 2. temperature / fan alerts (OFF by default, no popups) =================
+    check("alerts: OFF by default in config", c6["alerts"]["enabled"] is False and extras.alerts_enabled(c6) is False)
+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("monitor touched while alerts are off"))
+    og, ot = monitor.gpus, monitor.temps
+    monitor.gpus = monitor.temps = boom
+    try:
+        check("alerts: while OFF nothing is read at all", extras.alert_check(c6, {}) == [])
+    finally:
+        monitor.gpus, monitor.temps = og, ot
+    ac = dict(extras.ALERT_DEFAULTS, enabled=True, gpu_temp=80, cpu_temp=85, fan_pct=90, cooldown_min=10)
+    st, now0 = {}, 1_000_000.0
+    m1 = extras.evaluate_alerts({"gpu_temp": 84, "cpu_temp": 60, "fan": 40}, ac, st, now0)
+    check("alerts: over the GPU limit -> one plain bubble text, others quiet", len(m1) == 1 and "GPU" in m1[0] and "84" in m1[0] and "80" in m1[0], str(m1))
+    check("alerts: cooldown holds it back", extras.evaluate_alerts({"gpu_temp": 90}, ac, st, now0 + 300) == [])
+    check("alerts: fires again after the cooldown", len(extras.evaluate_alerts({"gpu_temp": 90}, ac, st, now0 + 601)) == 1)
+    m2 = extras.evaluate_alerts({"gpu_temp": 70, "cpu_temp": 95, "fan": 99}, ac, st, now0 + 602)
+    check("alerts: kinds have separate cooldowns (CPU + fan fire, GPU below limit)", len(m2) == 2 and any("CPU" in x for x in m2) and any("fan" in x for x in m2), str(m2))
+    check("alerts: disabled config yields nothing even when hot", extras.evaluate_alerts({"gpu_temp": 99}, dict(ac, enabled=False), {}, now0) == [])
+    calls = {"t": 0}
+    monitor.gpus = lambda ttl=0: [{"name": "g", "temp": 82.0, "util": 10, "fan": 50.0}]
+    def fake_temps():
+        calls["t"] += 1
+        return {"cpu": [("CPU Package", 70.0)], "gpu": [], "disk": [], "other": [], "source": "x", "cpu_note": None}
+    monitor.temps = fake_temps
+    try:
+        stt = {}
+        a1 = extras.read_alert_sources(ac, stt, 5000.0); a2 = extras.read_alert_sources(ac, stt, 5060.0); a3 = extras.read_alert_sources(ac, stt, 5200.0)
+        check("alerts: GPU temp/fan every look; CPU temp probed at most every 3 min", a1["gpu_temp"] == 82.0 and a1["fan"] == 50.0 and a1["cpu_temp"] == 70.0 and calls["t"] == 2 and a2["cpu_temp"] == 70.0, str(calls))
+    finally:
+        monitor.gpus, monitor.temps = og, ot
+    e = E()
+    r = e.handle("turn on temp alerts")
+    check("alerts: turning on is a plan; says bubble only, no popup/sound", r.pending and "ON" in r.text and "no popup" in r.text and "no sound" in r.text, r.text)
+    check("alerts: nothing changed before yes", c6["alerts"]["enabled"] is False and not os.path.exists(os.path.join(appdir, "config.json")))
+    r = e.handle("yes")
+    saved = json.load(open(os.path.join(appdir, "config.json")))
+    check("alerts: yes turns them on in memory and in config.json", c6["alerts"]["enabled"] is True and saved["alerts"]["enabled"] is True and "ON" in r.text, r.text)
+    r = e.handle("alert me when the gpu hits 78"); e.handle("yes")
+    check("alerts: 'alert me when the gpu hits 78' sets the GPU limit", c6["alerts"]["gpu_temp"] == 78 and c6["alerts"]["enabled"] is True and c6["alerts"]["cpu_temp"] == 90, str(c6["alerts"]))
+    r = e.handle("set the cpu temp alert to 82"); e.handle("yes")
+    check("alerts: limits change without flipping the toggle", c6["alerts"]["cpu_temp"] == 82 and c6["alerts"]["enabled"] is True)
+    r = e.handle("are temp alerts on"); check("alerts: status answers immediately", not r.pending and "ON" in r.text and "GPU 78" in r.text, r.text)
+    e.handle("stop temp alerts"); r = e.handle("yes")
+    check("alerts: 'stop temp alerts' is a command (not swallowed as a decline) and turns them off", c6["alerts"]["enabled"] is False, r.text)
+    e.handle("turn on fan alerts"); e.handle("no"); check("alerts: declining leaves them off", c6["alerts"]["enabled"] is False)
+    ui_src = open(os.path.join(ROOT, "deskhelper", "ui.py"), encoding="utf-8").read()
+    check("alerts/reminders: UI makes no sound and uses no OS toast", "bell(" not in ui_src and "toast" not in ui_src.lower().replace("self._toast", "").replace("_toast", "").replace("os toast", "") and "winsound" not in ui_src and "messagebox.show" not in ui_src.split("def alert_bubble")[1].split("def _alert_tick")[0])
+    check("alerts: UI only ticks when enabled (one dict lookup every 5 s otherwise)", "ac[\"enabled\"] and not self._alert_busy" in ui_src)
+
+    # ================= 4. PC snapshot =================
+    specs = extras.parse_specs(json.dumps({"os": "Microsoft Windows 10 Pro", "build": "19045", "ubr": 5247, "disp": "22H2", "arch": "64-bit", "bios_vendor": "American Megatrends", "bios_ver": "F31",
+            "bios_date": "2023-04-05", "board": "Gigabyte B450", "model": "Gigabyte B450", "ram": 17179869184, "cpu": "AMD Ryzen 5 3600", "cores": 6, "threads": 12,
+            "gpus": {"name": "NVIDIA GeForce GTX 1070", "driver": "31.0.15.3623", "date": "2024-01-10"}}))
+    check("snapshot: specs JSON parsed (a single GPU object is a list)", specs["gpus"][0]["driver"] == "31.0.15.3623" and extras.windows_build(specs) == "Microsoft Windows 10 Pro 22H2 (build 19045.5247)", extras.windows_build(specs))
+    evs = sysops.parse_events("2026-11-27T10:00:00|1000|Application Error||Faulting application chrome.exe\n2026-11-27T11:00:00|10016|DistributedCOM||permission settings\n2026-11-27T12:00:00|10016|DistributedCOM||permission settings\n")
+    txt = extras.render_snapshot(specs, {"cpu": [("CPU Package", 61.0)], "gpu": [("GTX 1070", 55.0)], "disk": [], "other": [], "cpu_note": None},
+                                 [("C:", 100e9, 500e9)], [{"name": "Samsung 970", "health": "Healthy", "temp": 38, "hours": 1200}], evs, nv="551.86", now=datetime.datetime(2026, 11, 28, 15, 0))
+    need = ["== Specs ==", "AMD Ryzen 5 3600", "16.0 GB" if "16.0 GB" in txt else "RAM:", "== Windows ==", "build 19045", "== BIOS ==", "F31", "2023-04-05", "== Graphics ==", "31.0.15.3623", "NVIDIA reports driver 551.86",
+            "== Temperatures ==", "CPU Package: 61 C", "== Disk usage ==", "C: - ", "80% used", "Samsung 970", "== Event Viewer errors", "DistributedCOM #10016 x2", "Application Error #1000"]
+    check("snapshot: has specs, Windows build, BIOS, GPU driver, temps, disk usage, Event Viewer errors", all(n in txt for n in need), str([n for n in need if n not in txt]))
+    check("snapshot: no-temps case is honest", "CPU temp" in extras.render_snapshot({}, {"cpu": [], "gpu": [], "disk": [], "other": [], "cpu_note": "CPU temp unavailable: x"}, [], [], []) or "temperature" in extras.render_snapshot({}, None, [], [], []).lower())
+    sv = (extras.gather_specs, extras.nvidia_driver, monitor.temps, monitor.volumes, monitor.drive_health)
+    extras.gather_specs, extras.nvidia_driver = lambda: specs, lambda: "551.86"
+    monitor.temps, monitor.volumes, monitor.drive_health = (lambda: {"cpu": [], "gpu": [("GTX", 50.0)], "disk": [], "other": [], "cpu_note": "CPU temp unavailable"}), (lambda: [("C:", 1e11, 5e11)]), (lambda: [])
+    try:
+        e = E(); desk = os.path.join(home, "Desktop")
+        r = e.handle("make a pc snapshot")
+        check("snapshot: it's a plan naming the Desktop file; nothing written yet", r.pending and desk in r.text and not os.listdir(desk), r.text)
+        r = e.handle("yes"); fs1 = os.listdir(desk)
+        check("snapshot: one .txt file saved on the Desktop with the sections", len(fs1) == 1 and fs1[0].endswith(".txt") and "== BIOS ==" in open(os.path.join(desk, fs1[0]), encoding="utf-8").read(), r.text + str(fs1))
+        e.handle("save my pc specs to a file on the desktop"); e.handle("yes"); fs2 = sorted(os.listdir(desk))
+        check("snapshot: a second one never overwrites (new name)", len(fs2) == 2 and fs2[0] != fs2[1], str(fs2))
+    finally:
+        extras.gather_specs, extras.nvidia_driver, monitor.temps, monitor.volumes, monitor.drive_health = sv
+
+    # ================= 11. capture & clip organizer =================
+    pn = extras.parse_capture_name
+    check("captures: name parsing (ShadowPlay / Game Bar / OBS / screenshot / folder hint)", pn("Apex Legends 2026.01.05 - 20.11.03.12.DVR.mp4") == ("Apex Legends", datetime.date(2026, 1, 5))
+          and pn("Halo Infinite 2026-02-11 18-00-01.mp4") == ("Halo Infinite", datetime.date(2026, 2, 11)) and pn("2026-03-02 21-15-00.mkv") == (None, datetime.date(2026, 3, 2))
+          and pn("Replay 2026-03-02 21-15-00.mkv") == (None, datetime.date(2026, 3, 2)) and pn("Screenshot Doom 2026-04-01 10-00-00.png")[0] == "Doom"
+          and pn("2026-03-02 21-15-00.mkv", "Elden Ring")[0] == "Elden Ring" and pn("clip.mp4")[1] is None, str([pn("Replay 2026-03-02 21-15-00.mkv"), pn("Screenshot Doom 2026-04-01 10-00-00.png")]))
+    cap = os.path.join(home, "Videos", "Captures"); long_ = os.path.join(TMP, "cap_long.mp4"); shortv = os.path.join(TMP, "cap_short.mp4")
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=1:d=65", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", long_)
+    ff("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=1:d=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", shortv)
+    os.makedirs(os.path.join(cap, "Apex Legends"))
+    mk = lambda rel, src: shutil.copy(src, os.path.join(cap, rel))
+    mk("Apex Legends 2026.01.05 - 20.11.03.12.DVR.mp4", long_); mk("Halo Infinite 2026-02-11 18-00-01.mp4", long_); mk("2026-03-02 21-15-00.mkv", long_)
+    mk("Fortnite 2026.01.07 - 10.00.00.00.mp4", shortv); mk(os.path.join("Apex Legends", "Apex Legends 2026.01.09 - 10.00.00.00.DVR.mp4"), long_)
+    shutil.copy(IMG, os.path.join(cap, "Apex Legends 2026-01-06 12-00-00.png")); open(os.path.join(cap, "notes.txt"), "w").write("not a capture")
+    snap = lambda: sorted(os.path.relpath(os.path.join(dp, f), cap) for dp, _, fs in os.walk(cap) for f in fs)
+    before = snap()
+    e = E()
+    r = e.handle("organize my captures in " + cap)
+    check("captures: plan shows game/date folders, Shorts gathering, undo hint; nothing moved yet", r.pending and "Apex Legends (3)" in r.text and "Halo Infinite (1)" in r.text and "Shorts candidate" in r.text and "undo last organize" in r.text and snap() == before, r.text)
+    os.makedirs(os.path.join(cap, "By Game", "Halo Infinite", "2026-02")); open(os.path.join(cap, "By Game", "Halo Infinite", "2026-02", "Halo Infinite 2026-02-11 18-00-01.mp4"), "w").write("existing")
+    r = e.handle("organize my captures in " + cap)     # re-plan so the clash is known
+    r = e.handle("yes"); after = snap()
+    check("captures: sorted into By Game/<game>/<yyyy-mm>", all(x in after for x in [os.path.join("By Game", "Apex Legends", "2026-01", "Apex Legends 2026.01.05 - 20.11.03.12.DVR.mp4"),
+          os.path.join("By Game", "Apex Legends", "2026-01", "Apex Legends 2026.01.09 - 10.00.00.00.DVR.mp4"), os.path.join("By Game", "Apex Legends", "2026-01", "Apex Legends 2026-01-06 12-00-00.png"),
+          os.path.join("By Game", "Other captures", "2026-03", "2026-03-02 21-15-00.mkv")]), str(after))
+    check("captures: short clip gathered into Shorts Candidates", os.path.join("Shorts Candidates", "Fortnite 2026.01.07 - 10.00.00.00.mp4") in after, str(after))
+    check("captures: an existing file is never overwritten (clash -> _2), nothing deleted", open(os.path.join(cap, "By Game", "Halo Infinite", "2026-02", "Halo Infinite 2026-02-11 18-00-01.mp4")).read() == "existing"
+          and os.path.join("By Game", "Halo Infinite", "2026-02", "Halo Infinite 2026-02-11 18-00-01_2.mp4") in after and len(after) == len(before) + 1 and "notes.txt" in after, str(after))
+    r = e.handle("undo last organize"); check("captures: undo plan", r.pending and "Undo the last organize" in r.text, r.text)
+    e.handle("yes"); after2 = snap()
+    check("captures: undo puts every capture back", all(x in after2 for x in before) and not any(x.startswith("Shorts Candidates") for x in after2), str(set(before) ^ set(after2)))
+    shutil.rmtree(os.path.join(cap, "By Game"))
+    r = e.handle("gather my shorts candidates in " + cap)
+    check("captures: 'gather my shorts candidates' only gathers shorts", r.pending and "Shorts candidate" in r.text and "Fortnite" in r.text and "Halo" not in r.text and "by game:" not in r.text, r.text)
+    e.handle("no")
+    check("captures: parser phrasings", all(ops_of(x) and ops_of(x)[0] == "capture_organize" for x in ["organize my captures", "sort my game clips by game", "gather my shorts candidates", "tidy up my obs recordings", "organize my shadowplay clips"])
+          and ops_of("gather my shorts candidates")[1]["what"] == "shorts")
+    check("captures: 'make a short from 0:10-0:40' is still the Shorts maker", parse("make a short from 0:10-0:40", "video").op == "shorts")
+    os.environ["USERPROFILE"] = os.environ["HOME"] = tempfile.mkdtemp(prefix="dh_nohome_")
+    r = E().handle("organize my captures"); os.environ["USERPROFILE"] = os.environ["HOME"] = home
+    check("captures: no folder known -> asks which", "Which folder holds your captures" in r.text and not r.pending, r.text)
+    r = E().handle("organize my captures in /usr"); check("captures: system folders refused", not r.pending and "system folder" in r.text, r.text)
+    c7 = dict(c6, captures=dict(c6["captures"], dirs=[cap])); r = E(c7).handle("organize my captures"); check("captures: config captures.dirs is used", r.pending and "Apex Legends" in r.text, r.text); 
+
+    # ================= 18. router / network drive check =================
+    pt = extras.parse_target
+    check("net: target parsing (UNC, UNC host only, mapped drive, address, local path)", pt("\\\\NAS\\media")["kind"] == "unc" and pt("\\\\NAS\\media")["host"] == "NAS" and pt("\\\\NAS")["path"] is None
+          and pt("Z:")["kind"] == "drive" and pt("z drive")["path"] == "Z:\\" and pt("192.168.1.1")["kind"] == "host" and pt("/tmp")["kind"] == "path")
+    try:
+        pt("hello world!!"); check("net: junk target rejected", False)
+    except OpError:
+        check("net: junk target rejected", True)
+    sv = (extras._tcp, extras._disk_usage, extras.NET_TIMEOUT, socket.gethostbyname)
+    socket.gethostbyname = lambda h: "10.0.0.5"
+    extras._tcp = lambda host, port, timeout=2.0: 4.0 if port == 445 else None
+    extras._disk_usage = lambda p: type("U", (), {"total": 4_000_000_000_000, "used": 2_800_000_000_000, "free": 1_200_000_000_000})()
+    o = extras.check_target("\\\\NAS\\media")
+    check("net: UNC share reachable + free space", "reachable" in o and "port 445" in o and "1.1 TB free" in o.replace("1.09 TB", "1.1 TB").replace("1.2 TB", "1.1 TB") and "70% used" in o, o)
+    o = extras.check_target("Z:"); check("net: mapped drive letter reports space", "Z:" in o and "free of" in o and "70% used" in o, o)
+    o = extras.check_target("192.168.1.1")
+    check("net: router address: reachability only, says how to see space", "NOT reachable" in o or "reachable" in o and "share" in o, o)
+    extras._tcp = lambda host, port, timeout=2.0: None
+    o = extras.check_target("\\\\NAS\\media"); check("net: unreachable is said plainly, no space guess", "NOT reachable" in o and "free of" not in o and "can't read its free space" in o, o)
+    socket.gethostbyname = lambda h: (_ for _ in ()).throw(OSError("nope"))
+    o = extras.check_target("\\\\ghost\\x"); check("net: unknown name", "can't find 'ghost'" in o, o)
+    socket.gethostbyname = lambda h: "10.0.0.5"; extras._tcp = lambda host, port, timeout=2.0: 3.0
+    extras.NET_TIMEOUT = 0.3; extras._disk_usage = lambda p: time.sleep(2)
+    t0 = time.time(); o = extras.check_target("Z:"); check("net: a hung share times out instead of freezing", "timed out" in o and time.time() - t0 < 1.5, o)
+    extras._disk_usage = lambda p: (_ for _ in ()).throw(PermissionError("denied"))
+    o = extras.check_target("\\\\NAS\\media"); check("net: access denied is explained", "couldn't read" in o and "login" in o, o)
+    o = extras.check_target("\\\\NAS"); check("net: UNC without a share asks for the share", "share name" in o, o)
+    extras._tcp, extras._disk_usage, extras.NET_TIMEOUT, socket.gethostbyname = sv
+    o = extras.check_target(home); check("net: real local path reads real free space", "free of" in o and "% used" in o, o)
+    e = E()
+    r = e.handle("check my nas")
+    check("net: no path configured -> Sparky asks for it", r.text.startswith(extras.NET_ASK) and "\\\\NAS" in r.text and not r.pending and e.await_net, r.text)
+    extras._tcp, extras._disk_usage, socket.gethostbyname = (lambda h, p, timeout=2.0: 2.0), (lambda p: type("U", (), {"total": 10e9, "used": 9.5e9, "free": 0.5e9})()), (lambda h: "1.1.1.1")
+    r = e.handle("\\\\NAS\\media")
+    saved = json.load(open(os.path.join(appdir, "config.json")))
+    check("net: the answer is checked right away and remembered in config.json", "reachable" in r.text and "nearly full" in r.text and "remember" in r.text and saved.get("network_drive") == "\\\\NAS\\media" and c6["network_drive"] == "\\\\NAS\\media", r.text)
+    r = e.handle("is the nas online"); check("net: later asks use the saved path, answered immediately", not r.pending and "reachable" in r.text and "NAS" in r.text, r.text)
+    c6["network_drive"] = ""; os.remove(os.path.join(appdir, "config.json")); e2 = E(); e2.handle("check my nas"); r = e2.handle("thanks")
+    check("net: a stray word after the question isn't taken as an address or saved", c6["network_drive"] == "" and "reachable" not in r.text and not os.path.exists(os.path.join(appdir, "config.json")), r.text)
+    r = e.handle("check the network drive Z: and remember it"); check("net: 'Z:' in the request is parsed + remembered", ops_of("check the network drive Z: and remember it") == ("net_drive_check", {"path": "Z:", "remember": True}) and "Z:" in r.text, str(ops_of("check the network drive Z:")))
+    check("net: UNC + address parser phrasings", ops_of("is my router up 192.168.1.1")[1].get("path") == "192.168.1.1" and ops_of("check the network drive \\\\NAS\\media")[1].get("path") == "\\\\NAS\\media"
+          and ops_of("how much space is left on the nas")[0] == "net_drive_check")
+    extras._tcp, extras._disk_usage, socket.gethostbyname = sv[0], sv[1], sv[3]
+    c6["network_drive"] = ""
+
+    # ================= 19. timers, reminders, quick notes (JSON, survive restarts, no sound) =================
+    reminders._reset()
+    base = datetime.datetime(2026, 11, 28, 15, 0).timestamp()
+    rc = lambda *a, **k: datetime.datetime.fromtimestamp(reminders.resolve_clock(*a, now=base, **k))
+    check("reminders: clock resolution (pm today, am -> tomorrow, 24h, ambiguous picks the next one, tomorrow)", rc(5, 0, "pm") == datetime.datetime(2026, 11, 28, 17, 0) and rc(9, 0, "am") == datetime.datetime(2026, 11, 29, 9, 0)
+          and rc(17, 30) == datetime.datetime(2026, 11, 28, 17, 30) and rc(5, 0) == datetime.datetime(2026, 11, 28, 17, 0) and rc(9, 0, "am", "tomorrow") == datetime.datetime(2026, 11, 29, 9, 0))
+    it = reminders.add("call mom", time.time() + 3600)
+    jp = os.path.join(os.environ["DESKHELPER_HOME"], "reminders.json")
+    check("reminders: stored in a local JSON file", os.path.exists(jp) and json.load(open(jp))["items"][0]["text"] == "call mom")
+    reminders._reset()      # = Sparky restarted
+    check("reminders: survive a restart", [i["text"] for i in reminders.pending()] == ["call mom"])
+    check("reminders: not due yet -> nothing", reminders.pop_due() == [])
+    due = reminders.pop_due(time.time() + 3800)
+    check("reminders: due ones come back once, with a 'was due' note when late; then gone for good", len(due) == 1 and due[0].startswith("call mom (was due") and reminders.pop_due(time.time() + 9999) == [], str(due))
+    reminders._reset(); check("reminders: a fired one stays fired after restart", reminders.pending() == [] and reminders.pop_due(time.time() + 99999) == [])
+    t0 = time.time()
+    for _ in range(20000):
+        reminders.pop_due()
+    check("reminders: the UI's 80 ms check is nearly free (20k checks < 0.25 s)", time.time() - t0 < 0.25, f"{time.time() - t0:.2f}")
+    e = E()
+    r = e.handle("remind me at 5pm to call mom")
+    check("reminders: 'remind me at 5pm to call mom' parses to a clock reminder and runs at once", ops_of("remind me at 5pm to call mom")[0] == "reminder" and ops_of("remind me at 5pm to call mom")[1]["text"] == "call mom"
+          and not r.pending and "remind you" in r.text and "no sound" in r.text and len(reminders.pending()) == 1, r.text)
+    check("reminders: 'remind me tomorrow at 9 to take out trash' text + day", ops_of("remind me tomorrow at 9am to take out the trash")[1]["text"] == "take out the trash"
+          and ops_of("remind me tomorrow at 9am to take out the trash")[1]["at"].endswith("09:00"))
+    r = e.handle("remind me in 10 seconds to stretch"); check("reminders: 'in N' timers still work and are stored too", ops_of("remind me in 10 minutes to stretch")[0] == "timer" and "Timer set" in r.text and len(reminders.pending()) == 2, r.text)
+    r = e.handle("show my reminders"); check("reminders: list is numbered", "1. " in r.text and "call mom" in r.text and "stretch" in r.text and not r.pending, r.text)
+    r = e.handle("cancel reminder 1"); check("reminders: 'cancel reminder 1' is a command (not swallowed as 'cancel') and cancels", "Cancelled" in r.text and len(reminders.pending()) == 1, r.text)
+    e.handle("remind me at 6pm to feed the cat"); r = e.handle("cancel the reminder about the cat"); check("reminders: cancel by words", "feed the cat" in r.text and len(reminders.pending()) == 1, r.text)
+    r = e.handle("cancel all reminders"); check("reminders: cancel all (marks cancelled, file kept)", reminders.pending() == [] and os.path.exists(jp), r.text)
+    for i in range(20):
+        reminders.add(f"r{i}", time.time() + 100 + i)
+    try:
+        reminders.add("one too many", time.time() + 500); check("reminders: cap at 20", False)
+    except OpError as ex:
+        check("reminders: cap at 20", "20" in str(ex))
+    for i in reminders.pending():
+        i["status"] = "cancelled"
+    reminders._save()
+    r = e.handle("quick note: call the bank"); check("notes: quick note saved in the JSON", "Noted" in r.text and not r.pending and ops_of("quick note: call the bank")[1]["text"] == "call the bank", r.text)
+    e.handle("jot down the router password is on the fridge"); e.handle("note to self: buy milk")
+    r = e.handle("show my notes"); check("notes: list", "call the bank" in r.text and "fridge" in r.text and "buy milk" in r.text, r.text)
+    r = e.handle("search my notes for fridge"); check("notes: search", "fridge" in r.text and "bank" not in r.text, r.text)
+    reminders._reset(); r = e.handle("show my notes"); check("notes: survive a restart", "call the bank" in r.text)
+    check("notes: 'add a note: ...' still goes to the v5 text-file notes", parse("add a note: call the bank").op == "append_note")
+    r = E().handle("remind me to stretch"); check("reminders: no time given -> asks (never guesses)", "didn't catch" in r.text.lower() or "when" in r.text.lower() or r.state == "error", r.text)
+
+    # ================= 22. game & emulator launcher =================
+    gd = os.path.join(home, "PS2"); os.makedirs(os.path.join(gd, "sub"))
+    for n in ("God of War.iso", "God of War II.iso", "Jak and Daxter.iso", "readme.txt"):
+        open(os.path.join(gd, n), "w").write("x")
+    open(os.path.join(gd, "sub", "Okami.chd"), "w").write("x")
+    bins = {n: os.path.join(home, n) for n in ("pcsx2.exe", "halo.exe", "bad.bat")}
+    for p_ in bins.values():
+        open(p_, "w").write("x")
+    cg = dict(c6, games={"controller_check": True, "emulators": {"pcsx2": {"exe": bins["pcsx2.exe"], "args": ["-batch", "{game}"], "games_dir": gd}, "dolphin": {"exe": os.path.join(home, "missing.exe")}},
+                         "list": {"halo": {"exe": bins["halo.exe"]}, "gow": {"emulator": "pcsx2", "file": os.path.join(gd, "God of War.iso")}, "evil": {"exe": bins["bad.bat"]}}})
+    launched, ctl = [], [(0, "none found")]
+    sv = (extras._launch_proc, extras.controllers)
+    extras._launch_proc, extras.controllers = (lambda exe, args: launched.append((exe, list(args)))), (lambda: ctl[0])
+    try:
+        e = E(cg)
+        check("games: parser phrasings (emulator+game, play X on emu, bare listed name) and not-games stay put", ops_of("launch pcsx2 with god of war") == ("game_launch", {"name": "pcsx2", "game": "god of war"})
+              and ops_of("play okami on pcsx2")[1] == {"name": "pcsx2", "game": "okami"} and ops_of("launch halo") == ("game_launch", {"name": "halo"})
+              and ops_of("start pcsx2 and play jak and daxter")[1]["game"] == "jak and daxter" and parse("open notepad").op == "launch_app" and (parse("play interstellar on the tv") is None or parse("play interstellar on the tv").op != "game_launch"))
+        r = e.handle("launch pcsx2 with god of war")
+        check("games: plan names the exact file + args and warns when no controller is connected; nothing started yet", r.pending and "Launch pcsx2 with God of War" in r.text and "WARNING: no controller detected" in r.text and "-batch" in r.text and not launched, r.text)
+        r = e.handle("yes")
+        check("games: confirmed -> started once, argv list (no shell), game path from the folder, warning repeated", launched == [(bins["pcsx2.exe"], ["-batch", os.path.join(gd, "God of War.iso")])] and "Started" in r.text and "no controller" in r.text, str(launched) + r.text)
+        ctl[0] = (1, "XInput"); launched.clear()
+        r = e.handle("launch pcsx2 with jak and daxter"); check("games: controller connected -> says so, no warning", "1 connected" in r.text and "WARNING" not in r.text, r.text); e.handle("yes")
+        check("games: fuzzy title match", launched and launched[0][1][1].endswith("Jak and Daxter.iso"))
+        r = e.handle("launch pcsx2 with okami"); check("games: finds games one folder down", r.pending and "Okami" in r.text, r.text); e.handle("no")
+        r = e.handle("launch pcsx2 with zelda"); check("games: unknown title -> says so, nothing runs", "couldn't find a game matching 'zelda'" in r.text and not r.pending, r.text)
+        r = e.handle("launch pcsx2 with ../../etc/passwd"); check("games: typed text never becomes a path", not r.pending and not any("passwd" in str(x) for x in launched), r.text)
+        launched.clear(); e.handle("launch halo"); e.handle("yes"); check("games: a listed program launches with no args", launched == [(bins["halo.exe"], [])], str(launched))
+        launched.clear(); e.handle("launch gow"); e.handle("yes"); check("games: a listed emulator game uses its emulator and file", launched and launched[0][0] == bins["pcsx2.exe"] and launched[0][1][-1].endswith("God of War.iso"), str(launched))
+        r = e.handle("launch dolphin"); check("games: a missing exe is reported", not r.pending and "isn't set or isn't there" in r.text, r.text)
+        r = e.handle("launch evil"); check("games: only .exe programs ever launch", not r.pending and "isn't set or isn't there" in r.text, r.text)
+        r = E(c6).handle("launch pcsx2 with god of war"); check("games: nothing configured -> explains how (config.json)", "config.json" in r.text and not r.pending, r.text)
+        try:
+            validate_ok = __import__("deskhelper.ops", fromlist=["validate"]).validate({"op": "game_launch", "params": {"name": "notepad"}}); r = E(cg)._run_now([validate_ok]); check("games: model-mapped unknown name is refused by the maker", "isn't in my game list" in r.text, r.text)
+        except Exception as ex:
+            check("games: model-mapped unknown name is refused", False, repr(ex))
+        ctl[0] = (0, "none"); cg2 = dict(cg, games=dict(cg["games"], controller_check=False)); r = E(cg2).handle("launch halo"); check("games: controller_check can be turned off", "controller" not in r.text.lower(), r.text); E(cg2).handle("no")
+    finally:
+        extras._launch_proc, extras.controllers = sv
+    n, how = extras.controllers(); check("games: controller probe returns a count off-Windows without crashing", n == 0 and isinstance(how, str))
+
+    # ================= 25. driver / BIOS / Windows build inventory (offline, honest) =================
+    drv = extras.parse_drivers(json.dumps([
+        {"n": "NVIDIA GeForce GTX 1070", "c": "DISPLAY", "m": "NVIDIA", "v": "31.0.15.3623", "d": "2024-01-10"},
+        {"n": "Realtek PCIe GbE Family Controller", "c": "NET", "m": "Realtek", "v": "10.68.0.0", "d": "2024-02-02"},
+        {"n": "WAN Miniport (IP)", "c": "NET", "m": "Microsoft", "v": "10.0.19041.1", "d": "2020-01-01"},
+        {"n": "Realtek High Definition Audio", "c": "MEDIA", "m": "Realtek", "v": "6.0.9500.1", "d": "2023-05-05"},
+        {"n": "AMD SMBus", "c": "SYSTEM", "m": "AMD", "v": "5.12.0.38", "d": "2022-01-01"},
+        {"n": "Standard NVM Express Controller", "c": "HDC", "m": "Microsoft", "v": "10.0.19041.1", "d": "2020-01-01"},
+        {"n": "Microsoft ACPI-Compliant System", "c": "SYSTEM", "m": "Microsoft", "v": "10.0.19041.1", "d": "2020-01-01"}]))
+    inv = extras.render_inventory(specs, drv, "551.86")
+    need = ["Windows: Microsoft Windows 10 Pro 22H2 (build 19045.5247)", "BIOS: American Megatrends F31 (2023-04-05)", "GTX 1070: driver 31.0.15.3623", "NVIDIA reports driver 551.86", "Realtek PCIe GbE", "Realtek High Definition Audio",
+            "AMD SMBus: 5.12.0.38", "Standard NVM Express Controller", "Chipset / platform:", "Storage controllers:"]
+    check("drivers: GPU, chipset, BIOS, Windows build, other drivers with versions", all(n in inv for n in need), str([n for n in need if n not in inv]))
+    check("drivers: virtual/miniport/generic ACPI noise filtered out", "WAN Miniport" not in inv and "ACPI-Compliant" not in inv)
+    low = inv.lower()
+    check("drivers: offline honesty: never says latest/up to date; says it can't tell", "latest" not in low and "up to date" not in low and "up-to-date" not in low and "newest" not in low and "can only tell you what is installed" in inv, inv[-300:])
+    sv = (extras.IS_WIN, monitor._powershell, extras.nvidia_driver)
+    extras.IS_WIN = True
+    extras.nvidia_driver = lambda: "551.86"
+    extras.monitor._powershell = lambda script, timeout=25: json.dumps({"os": "Microsoft Windows 11 Home", "build": "22631", "ubr": 4602, "disp": "23H2", "bios_vendor": "ASUS", "bios_ver": "1604", "bios_date": "2024-03-01",
+                                                                         "gpus": [{"name": "NVIDIA GeForce RTX 3060", "driver": "32.0.15.5599", "date": "2024-06-01"}]}) if "Win32_OperatingSystem" in script else json.dumps([{"n": "AMD SMBus", "c": "SYSTEM", "m": "AMD", "v": "5.12", "d": "2022-01-01"}])
+    try:
+        for q in ("show my driver versions", "what bios version do I have", "is my gpu driver up to date", "do I have the latest gpu driver"):
+            r = E().handle(q)
+            lo = r.text.lower()
+            check(f"drivers: '{q}' -> read-only inventory, no claim about latest", not r.pending and "32.0.15.5599" in r.text and "1604" in r.text and "latest" not in lo and "up to date" not in lo and "can only tell you what is installed" in r.text, r.text[:300])
+    finally:
+        extras.IS_WIN, extras.monitor._powershell, extras.nvidia_driver = sv
+    check("drivers: 'update my drivers' is not mapped to the inventory", (parse("update my drivers") is None) or parse("update my drivers").op != "driver_inventory")
+    r = E().handle("show my driver versions"); check("drivers: off-Windows it says it is Windows-only instead of inventing", "come from Windows" in r.text and "latest" not in r.text.lower(), r.text)
+
+    # ================= LLM-mapper route (whitelisted ops), for each ability =================
+    LL = [("ugh my box sounds like a jet engine", '{"op":"why_slow","params":{}}', "why_slow"),
+          ("buzz me when the graphics card tops 75 degrees", '{"op":"alerts","params":{"action":"on","gpu_temp":75}}', "alerts"),
+          ("dump everything about this rig into a text file please", '{"op":"pc_snapshot","params":{}}', "pc_snapshot"),
+          ("my obs footage is a mess, please deal with it", '{"op":"capture_organize","params":{"what":"sort"}}', "capture_organize"),
+          ("can i reach the storage box in the closet", '{"op":"net_drive_check","params":{}}', "net_drive_check"),
+          ("dont let me forget the dentist at 3", '{"op":"reminder","params":{"action":"add","text":"the dentist","at":"15:00"}}', "reminder"),
+          ("noodle this thought for me: ask jim about the invoice", '{"op":"quick_note","params":{"action":"add","text":"ask jim about the invoice"}}', "quick_note"),
+          ("fire it up, ps2 time, gow", '{"op":"game_launch","params":{"name":"pcsx2","game":"god of war"}}', "game_launch"),
+          ("which version is my graphics software", '{"op":"driver_inventory","params":{}}', "driver_inventory")]
+    for text, reply, op in LL:
+        a0 = parse(text)
+        check(f"llm-route: the rule parser doesn't read '{text[:30]}' (so the mapper is what's used)", a0 is None or a0.op != op, str(a0))
+        OL.reply = reply
+        got = llm.translate(text, None, cl)
+        check(f"llm-route: model JSON for {op} validates into the whitelisted op", got and got.op == op, str(got))
+    check("llm-route: system prompt teaches the model all the new ops", all(f'"op":"{o}"' in llm._system_prompt() for o in ("why_slow", "alerts", "pc_snapshot", "capture_organize", "net_drive_check", "reminder", "quick_note", "game_launch", "driver_inventory")))
+    sv = (extras.gather_why, extras.gather_specs)
+    extras.gather_why = lambda: P(cpu=90, procs={"blender.exe": {"cpu": 80, "ram": 1e9, "io": 0}})
+    OL.reply = '{"op":"why_slow","params":{}}'; r = eng.Engine(cl).handle("ugh my box sounds like a jet engine")
+    check("llm-route: mapped why_slow runs (answers at once, one sentence)", not r.pending and "blender" in r.text, r.text)
+    extras.gather_why = sv[0]
+    OL.reply = '{"op":"alerts","params":{"action":"on","gpu_temp":75}}'; e = eng.Engine(cl); r = e.handle("buzz me when the graphics card tops 75 degrees")
+    check("llm-route: mapped alerts asks first (plan), then applies", r.pending and "ON" in r.text and "GPU 75 C" in r.text, r.text); e.handle("yes"); check("llm-route: alerts applied", cl["alerts"]["enabled"] is True and cl["alerts"]["gpu_temp"] == 75)
+    OL.reply = '{"op":"reminder","params":{"action":"add","text":"the dentist","at":"15:00"}}'; n0 = len(reminders.pending()); r = eng.Engine(cl).handle("dont let me forget the dentist at 3")
+    check("llm-route: mapped reminder (HH:MM, 24h) is stored", len(reminders.pending()) == n0 + 1 and "dentist" in r.text, r.text)
+    OL.reply = '{"op":"quick_note","params":{"action":"add","text":"ask jim about the invoice"}}'; r = eng.Engine(cl).handle("noodle this thought for me: ask jim about the invoice")
+    check("llm-route: mapped quick_note stored", "Noted" in r.text, r.text)
+    OL.reply = '{"op":"capture_organize","params":{"what":"sort"}}'; cl2 = dict(cl, captures=dict(cl["captures"], dirs=[cap])); r = eng.Engine(cl2).handle("my obs footage is a mess, please deal with it")
+    check("llm-route: mapped capture_organize is a plan (preview), not an immediate move", r.pending and "AI helper read" in r.text, r.text)
+    for bad, why in (('{"op":"alerts","params":{"action":"on","gpu_temp":500}}', "limit out of range"), ('{"op":"reminder","params":{"action":"add","text":"x"}}', "reminder without a time"),
+                     ('{"op":"quick_note","params":{"action":"add"}}', "note without text"), ('{"op":"game_launch","params":{}}', "launch without a name"),
+                     ('{"op":"reminder","params":{"action":"add","text":"x","at":"tomorrow-ish"}}', "garbage time"), ('{"op":"capture_organize","params":{"what":"delete"}}', "bad enum"),
+                     ('{"op":"game_launch","params":{"name":"x","exe":"C:\\\\evil.exe"}}', "extra exe param is dropped")):
+        OL.reply = bad
+        try:
+            got = llm.translate("x", None, cl); ok = (why == "extra exe param is dropped" and got and "exe" not in got.params)
+        except OpError:
+            ok = why != "extra exe param is dropped"
+        check(f"llm-route: invalid mapping rejected ({why})", ok)
+    srv.shutdown()
+
 
 if __name__ == "__main__":
     if not find_tool("ffmpeg", cfg):
         print("ffmpeg not found"); sys.exit(2)
-    for fn in (t_video, t_audio, t_image, t_batch_naming, t_library, t_jellyfin, t_llm, t_engine, t_regress, t_tools, t_sprite_dictation, t_v5):
+    for fn in (t_video, t_audio, t_image, t_batch_naming, t_library, t_jellyfin, t_llm, t_engine, t_regress, t_tools, t_sprite_dictation, t_v5, t_v6):
         try:
             fn()
         except Exception as ex:

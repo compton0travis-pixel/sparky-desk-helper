@@ -51,6 +51,7 @@ Type `help` for categories, `help files` / `help pc` for examples. Read-only hel
 | Files & folders | `bulk_rename`, `find_duplicates`*, `move_duplicates`, `organize_files`, `largest_files`*, `find_files`*, `zip_folder`, `unzip`, `file_hash`* |
 | My PC (read-only) | `pc_health`*, `pc_status`*, `pc_temps`*, `kernel_power`*, `temp_files`*, `top_processes`*, `net_check`* |
 | Quick utils | `calc`*, `units`*, `timer`*, `clock`*, `random`* |
+| v6 | `why_slow`*, `alerts`, `pc_snapshot`, `capture_organize`, `net_drive_check`*, `reminder`*, `quick_note`*, `game_launch`, `driver_inventory`* (see below) |
 
 Examples: `make a short from 0:10-0:40` (1080x1920, blurred-fill or `cropped`, max 60 s), `make a chromecast copy` (new `_cast.mkv`; original untouched), `join these videos` (folder), `louder by 50%`, `normalize the audio`, `make it black and white`, `add caption "Hello" at the top`, `turn these images into a pdf` (folder), `merge the pdfs`, `extract pages 2-4`, `zip this folder`, `unzip this`, `rename all to lowercase` / `add prefix "2026_"` / `number them`, `find duplicates` then `move the duplicates aside` (to `_duplicates`; first copy stays), `organize by type`, `what's taking up space`, `find pdf files bigger than 50 MB`, `pc status`, `how hot is my gpu` (nvidia-smi), `kernel power 41 count last 30 days`, `how big are my temp files` (never deletes), `what's using my memory`, `am I online`, `15% of 240`, `72 f to c`, `remind me in 10 minutes to stretch`, `days until christmas`, `flip a coin`, `make a password`. `pc status and temps` runs two helpers. `copy that` puts the last answer on the clipboard.
 
@@ -69,7 +70,7 @@ All of this goes through the same rule: a plan is shown first, nothing is ever d
 * **Organize by content**: `organize F:\Documents by what's in them` (add `and rename them` to name files from their contents). Preview, batches of 120, topic folders with type folders as the fallback, logged so `undo last organize` works. When nothing fits it says why.
 * **Primitives you can combine in one plan**: make folder, copy, move, rename, write a text file, add a note, open a folder/file, start a Windows tool or Start Menu app. `make a folder called Taxes and move the pdfs into it` is one preview.
 * **Save the chat**: `save our chat to my desktop`.
-* **PC care**: `why is my PC slow/hot` (verdict, likely causes, readings), `why did my PC shut off` (Event Viewer: Kernel-Power 41, blue-screen codes, GPU driver resets, WHEA, disk errors; plus the rolling log if on), `turn on the rolling log` (off by default; one tiny sample a minute while Sparky runs), `will this play on the chromecast` (ffprobe vs Chromecast Ultra formats), `what's taking up space on F:`, `shut down when done` (asks first, 60 s warning, `abort shutdown`; only after every step succeeded).
+* **PC care**: `why is my PC slow/hot` (v6: one sentence naming the top culprit), `why did my PC shut off` (Event Viewer: Kernel-Power 41, blue-screen codes, GPU driver resets, WHEA, disk errors; plus the rolling log if on), `turn on the rolling log` (off by default; one tiny sample a minute while Sparky runs), `will this play on the chromecast` (ffprobe vs Chromecast Ultra formats), `what's taking up space on F:`, `shut down when done` (asks first, 60 s warning, `abort shutdown`; only after every step succeeded).
 * **Honesty**: `can you X?` is answered from the real tool list. The chat model is told it can't act, and any reply claiming an action happened is stripped. The mapper only gets Jellyfin ops when you mention Jellyfin, the TV, movies or shows.
 * The local model runs on CPU only (`num_gpu 0`), keeps 4096 tokens of context (the last ~6 turns are included) and unloads 30 s after the last use.
 
@@ -85,6 +86,34 @@ Ask in plain words: `how's my pc doing`, `why is my pc slow`, `what's using my g
 * **Live mini-monitor**: the `Monitor` button, or say `show monitor` / `hide monitor`. Bars for CPU, RAM, GPU, VRAM plus net rates, refreshed every 2 s only while the bubble is open. Closing the bubble stops all polling. It never launches PowerShell.
 
 Update in place: this version adds `psutil`; `Run.bat` installs it once on the next start (needs internet that one time). Your config and Jellyfin key are untouched.
+
+## New in v6: eight more abilities
+
+Everything below follows the v5 rules: a plan is shown first for anything that changes something, nothing is ever deleted or overwritten (names get `_2`), system folders are refused, and Sparky stays offline. Read-only answers come straight back. Say `help games`, `help notes`, `help alerts`, `help drivers` for examples.
+
+| Ability | Say | Notes |
+|---|---|---|
+| **Why is my PC slow, loud or hot?** | `why is my pc slow` / `why are my fans so loud` | One plain sentence naming the top CPU, RAM, GPU or disk culprit and a suggestion (psutil, plus `nvidia-smi` if present). Honest when the GPU app can't be identified. The long report is still `how's my pc doing`. |
+| **Temperature & fan alerts** | `turn on temp alerts`, `alert me when the gpu hits 80`, `set the cpu temp alert to 85`, `are temp alerts on`, `turn off temp alerts` | **OFF by default.** When on, a small non-modal bubble appears beside Sparky (never a Windows toast, no sound, doesn't take keyboard focus), at most one per kind per cooldown. One `nvidia-smi` call a minute; CPU temp needs LibreHardwareMonitor and is probed at most every 3 minutes. While off, nothing runs. Settings: `config.json` -> `alerts`. |
+| **PC snapshot report** | `make a pc snapshot` / `save my pc specs to a file` | One new `.txt` on the Desktop: specs, Windows build, BIOS, GPU driver, temperatures if readable, disk usage, recent Event Viewer errors. Never overwrites. |
+| **Capture & clip organizer** | `organize my captures`, `sort my game clips by game`, `gather my shorts candidates` | OBS / ShadowPlay / Game Bar names are read for game and date. Plan: `By Game\<game>\<yyyy-mm>\` plus a `Shorts Candidates` folder for videos up to 60 s. Preview, batches of 120, `undo last organize` works. Folders: `config.json` -> `captures.dirs` (default `Videos\Captures` if it exists) or name a folder in the sentence. |
+| **Router / network drive check** | `check my nas`, `is the router up`, `check Z:`, `how much space is left on the nas` | Reachable? Free space? Handles `\\server\share`, mapped drive letters and plain addresses, and gives up on a hung share after 8 s. Set `network_drive` in `config.json`; if it is blank Sparky asks, and the path you answer with is remembered. |
+| **Timers, reminders, quick notes** | `remind me at 5pm to call mom`, `remind me in 10 minutes to stretch`, `show my reminders`, `cancel reminder 2`, `quick note: call the bank`, `show my notes`, `search my notes for bank` | Kept in `%LOCALAPPDATA%\DeskHelper\reminders.json`, so they survive restarts (a reminder that came due while Sparky was closed shows when he starts). Alerts are a Sparky bubble only: no sound. `add a note: ...` still appends to `Documents\Sparky Notes.txt` as in v5. |
+| **Game & emulator launcher** | `launch pcsx2 with god of war`, `play okami on pcsx2`, `launch halo` | Only what you list in `config.json` -> `games` can start. Warns if no controller is connected (XInput, then a Windows device check). |
+| **Driver & version inventory** | `show my driver versions`, `what bios version do I have` | Read-only: Windows build, BIOS, GPU driver and chipset/storage/network/audio driver versions. Offline, so it **never says anything is the latest**: it lists what is installed. It never installs or changes drivers. |
+
+Config keys added in v6 (all optional):
+
+```json
+"alerts":   {"enabled": false, "cpu_temp": 90, "gpu_temp": 85, "fan_pct": 95, "cooldown_min": 20, "check_s": 60},
+"captures": {"dirs": [], "sorted_folder": "By Game", "shorts_folder": "Shorts Candidates", "shorts_max_s": 60},
+"network_drive": "\\\\NAS\\media",
+"games": {
+  "controller_check": true,
+  "emulators": {"pcsx2": {"exe": "C:\\Emus\\pcsx2-qt.exe", "args": ["-batch", "{game}"], "games_dir": "D:\\Games\\PS2"}},
+  "list": {"halo": {"exe": "C:\\Games\\Halo\\halo.exe"}, "gow": {"emulator": "pcsx2", "file": "D:\\Games\\PS2\\God of War.iso"}}
+}
+```
 
 ## Operations (the original whitelist)
 | op | what |

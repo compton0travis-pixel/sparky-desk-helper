@@ -735,6 +735,8 @@ def _run_reminder(job, cfg, progress, cancel):
     else:
         raise OpError("When? Say e.g. 'remind me at 5pm to call mom' or 'remind me in 20 minutes'.")
     it = reminders.add(text, due, kind="reminder")
+    if it.get("dup"):
+        return f"You already have that one: {it['text']}, {reminders.fmt_when(it['due'])}. I didn't add it twice."
     return f"Okay, I'll remind you {reminders.fmt_when(it['due'])}: {it['text']}. It shows as a bubble by me, with no sound, and it survives a restart."
 
 
@@ -786,6 +788,11 @@ def _norm_words(s):
     return re.findall(r"[a-z0-9]+", s.lower())
 
 
+def _acronym(stem):
+    ws = [w for w in _norm_words(stem) if w not in ("of", "the", "and", "a")]
+    return "".join(w if w.isdigit() else w[0] for w in ws)
+
+
 def find_game_file(games_dir, query, exts=None):
     """Best file under games_dir (2 levels) for the query words; ambiguity raises with the options."""
     exts = {e.lower().lstrip(".") for e in (exts or GAME_EXT)}
@@ -805,6 +812,9 @@ def find_game_file(games_dir, query, exts=None):
         stems = {os.path.splitext(os.path.basename(c))[0]: c for c in cands}
         m = difflib.get_close_matches(" ".join(q), [s.lower() for s in stems], 3, 0.75)
         full = [c for s, c in stems.items() if s.lower() in m]
+    if not full:                       # acronyms and run-together names: 'gt4' -> Gran Turismo 4, 'godofwar' -> God of War
+        key = "".join(q)
+        full = [c for c in cands if key and key in (_acronym(os.path.splitext(os.path.basename(c))[0]), "".join(_norm_words(os.path.splitext(os.path.basename(c))[0])))]
     if not full:
         raise OpError(f"I couldn't find a game matching '{query}' in {games_dir}.")
     exact = [c for c in full if _norm_words(os.path.splitext(os.path.basename(c))[0]) == q]

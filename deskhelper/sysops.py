@@ -200,6 +200,8 @@ def _run_crash(job, cfg, progress, cancel):
 
 
 def mk_rolling(base, a, cfg, ctx):
+    if a.params["action"] == "status":
+        return _job(a, "Rolling log status", lambda job, cfg, progress, cancel: f"The rolling log is {'ON' if rolling_enabled() else 'OFF'}. ('turn on the rolling log' / 'turn off the rolling log' changes it.)")
     on = a.params["action"] == "on"
     det = ([f"every 60 s: CPU, RAM, GPU load and GPU temp written to {rolling_path()}", "tiny (about 100 KB a day), trimmed at 2 MB, only runs while Sparky is open",
             "no PowerShell, no extra load; say 'turn off the rolling log' any time"] if on else ["stops sampling; the existing log file is kept"])
@@ -329,13 +331,15 @@ def shutdown_now(delay=60):
 
 def mk_shutdown(base, a, cfg, ctx):
     d = int(a.params.get("delay", 60))
-    return _job(a, f"Shut the PC down in {d} seconds", _run_shutdown, data={"delay": d},
-                details=["unsaved work in other programs can be lost", f"you get a {d} s warning; say 'abort shutdown' to stop it"])
+    when = f"{d // 3600} h {d % 3600 // 60} min" if d >= 3600 else f"{d // 60} min" if d >= 120 and d % 60 == 0 else f"{d} seconds"
+    return _job(a, f"Shut the PC down in {when}", _run_shutdown, data={"delay": d},
+                details=["unsaved work in other programs can be lost", f"it starts in {when}; say 'abort shutdown' to stop it"])
 
 
 def _run_shutdown(job, cfg, progress, cancel):
     shutdown_now(job.data["delay"])
-    return f"Shutting down in {job.data['delay']} seconds. Say 'abort shutdown' to stop it."
+    return f"Shutting down in {job.data['delay']} seconds. Say 'abort shutdown' to stop it." if job.data["delay"] < 120 else \
+        f"Shutdown is set for {job.data['delay'] // 60} min from now. Say 'abort shutdown' to stop it."
 
 
 def mk_abort(base, a, cfg, ctx):

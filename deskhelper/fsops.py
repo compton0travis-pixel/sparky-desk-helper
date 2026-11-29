@@ -33,6 +33,7 @@ class Ctx:
     """Planning context for multi-step plans: paths earlier steps will create."""
     def __init__(self, base, cfg):
         self.base, self.cfg, self.virt = base, cfg, set()
+        self.last = None      # the item an earlier step of this plan made or copied: what 'it' means
 
     def exists(self, p):
         return os.path.exists(p) or os.path.normcase(p) in self.virt
@@ -90,8 +91,10 @@ def mk_make_folder(base, a, cfg, ctx):
         d = os.path.normpath(os.path.join(_base_dir(ctx.base) or paths.known_folder("desktop") or paths.home(), raw))
     paths.check_safe(d, cfg, "create a folder in")
     if ctx.exists(d):
+        ctx.last = d
         return _job(a, f"Folder already exists: {d} (nothing to do)", _run_noop)
     ctx.add(d)
+    ctx.last = d
     return _job(a, f"Make a new folder: {d}", _run_mkdir, data={"dir": d})
 
 
@@ -132,6 +135,20 @@ TYPE_WORDS = {"pdf": {"pdf"}, "pdfs": {"pdf"}, "image": TYPE_DIRS["Images"], "im
 def _src_list(a, ctx):
     """One path, or every loose file of a type ('the pdfs', 'all photos') in the current folder."""
     v = (a.params.get("src") or "").strip()
+    parts = [x for x in re.split(r"\s*(?:,|&|\band\b)\s*", v) if x]
+    if len(parts) > 1 and not os.path.exists(paths.resolve(v, ctx.base) or "\0"):      # 'the pdfs and docx' -> both kinds
+        import copy as _cp
+        got, err = [], None
+        for x in parts:
+            b = _cp.copy(a)
+            b.params = dict(a.params, src=x)
+            try:
+                got += [g for g in _src_list(b, ctx) if g not in got]
+            except OpError as e:
+                err = e
+        if not got:
+            raise err
+        return got
     m = re.fullmatch(r"(?:all (?:of )?(?:the )?|the |every )?(?:\.)?([a-z0-9]{2,10}?)s?(?: files?)?", v, re.I) if v else None
     if m:
         w = m.group(1).lower()
@@ -158,6 +175,7 @@ def mk_copy(base, a, cfg, ctx):
         sz, nn = _tree_size(src) if os.path.exists(src) else (0, 1)
         size, n = size + sz, n + nn
         ctx.add(dst)
+        ctx.last = dst
         pairs.append((src, dst))
         mk0 = mk0 or mk
     det = ["nothing is overwritten; the originals stay where they are"]
@@ -224,12 +242,14 @@ def mk_move(base, a, cfg, ctx):
     pairs, mk0, cross = [], None, False
     for src in srcs:
         paths.check_safe(src, cfg, "move")
+        paths.check_not_protected(src, "move")
         dst, mk = _dest_for(a.params["dest"], src, ctx)
         paths.check_safe(dst, cfg, "move into")
         if os.path.isdir(src) and os.path.normcase(dst).startswith(os.path.normcase(src.rstrip("\\/")) + os.sep):
             raise OpError("I can't move a folder into itself.")
         cross = cross or (os.path.isdir(src) and os.path.splitdrive(src)[0].lower() != os.path.splitdrive(dst)[0].lower())
         ctx.add(dst)
+        ctx.last = dst
         pairs.append((src, dst))
         mk0 = mk0 or mk
     det = ["nothing is deleted or overwritten"]
@@ -271,15 +291,22 @@ def _run_move(job, cfg, progress, cancel):
 
 
 def mk_rename(base, a, cfg, ctx):
-    src = _src(a, ctx)
+    if (a.params.get("src") or a.params.get("path")):
+        src = _src(a, ctx)
+    elif ctx.last:
+        src = ctx.last           # 'rename it' inside a chain: the thing the chain just made or copied, never the folder around it
+    else:
+        src = _src(a, ctx)
     paths.check_safe(src, cfg, "rename")
+    paths.check_not_protected(src, "rename")
     nn = a.params["new_name"].strip()
     if not _newname_ok(nn):
         raise OpError("A new name can't contain \\ / : * ? \" < > |.")
-    if os.path.isfile(src) and not os.path.splitext(nn)[1]:
+    if not os.path.splitext(nn)[1] and not os.path.isdir(src):
         nn += os.path.splitext(src)[1]
-    dst = ctx.unique(os.path.join(os.path.dirname(src), nn))
+    dst = ctx.unique(os.path.join(os.path.dirname(src.rstrip("\\/")), nn))
     ctx.add(dst)
+    ctx.last = dst
     return _job(a, "Rename", _run_move, details=["nothing is overwritten"], moves=[(src, dst)], data={"pairs": [(src, dst)]})
 
 
@@ -451,6 +478,16 @@ def mk_search(base, a, cfg, ctx):
                 data={"q": p["query"], "roots": roots, "content": p.get("content", True)})
 
 
+def _has(w, text):
+    """Word match that ignores plurals: 'taxes' finds 'tax', 'receipt' finds 'receipts'."""
+    if w in text:
+        return True
+    for suf in ("es", "s"):
+        if len(w) > 3 and w.endswith(suf) and w[:-len(suf)] in text:
+            return True
+    return False
+
+
 def search(roots, query, content=True, budget=25.0, max_hits=25, reads=1500):
     q = textread.words(query) or query.lower().split()
     t0, hits, scanned, cread, stopped = time.time(), [], 0, 0, False
@@ -463,7 +500,7 @@ def search(roots, query, content=True, budget=25.0, max_hits=25, reads=1500):
                 scanned += 1
                 fp = os.path.join(dp, fn)
                 stem = os.path.splitext(fn)[0].lower().replace("_", " ").replace("-", " ")
-                if all(w in stem for w in q):
+                if all(_has(w, stem) for w in q):
                     hits.append((0, fp, "name match"))
                 elif content and textread.readable(fp) and cread < reads:
                     try:
@@ -474,8 +511,8 @@ def search(roots, query, content=True, budget=25.0, max_hits=25, reads=1500):
                     except (OSError, OpError):
                         continue
                     low = txt.lower()
-                    if all(w in low for w in q):
-                        i = low.find(q[0])
+                    if all(_has(w, low) for w in q):
+                        i = max(0, low.find(q[0]) if q[0] in low else low.find(q[0].rstrip('es') if q[0].endswith('es') else q[0].rstrip('s')))
                         snip = re.sub(r"\s+", " ", txt[max(0, i - 50): i + 110]).strip()
                         hits.append((1, fp, "...%s..." % snip))
                 if len(hits) >= max_hits or time.time() - t0 > budget:

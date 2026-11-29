@@ -1040,9 +1040,9 @@ def t_v5():
     e6.handle("yes"); check("note written (new file, in the folder)", open(os.path.join(dl, "ideas.txt")).read().strip() == "buy milk and eggs")
     e6.handle("write a note called ideas saying second"); e6.handle("yes")
     check("write never overwrites", open(os.path.join(dl, "ideas.txt")).read().strip() == "buy milk and eggs" and os.path.isfile(os.path.join(dl, "ideas_2.txt")))
-    r = e6.handle("add a note: call the bank"); e6.handle("yes")
-    nf = os.path.join(docs, "Sparky Notes.txt"); check("append_note adds a dated line", os.path.isfile(nf) and "call the bank" in open(nf).read(), r.text)
-    e6.handle("add a note: second"); e6.handle("yes"); check("append keeps earlier notes", len(open(nf).read().strip().splitlines()) == 2)
+    nf = os.path.join(docs, "Sparky Notes.txt"); r = e6.handle(f'add a note to "{nf}": call the bank'); e6.handle("yes")
+    check("append_note adds a dated line", os.path.isfile(nf) and "call the bank" in open(nf).read(), r.text)
+    e6.handle(f'add a note to "{nf}": second'); e6.handle("yes"); check("append keeps earlier notes", len(open(nf).read().strip().splitlines()) == 2)
     try:
         validate({"op": "delete_file", "params": {"path": "x"}}); check("no delete op exists", False)
     except ValidationError:
@@ -1448,7 +1448,7 @@ def t_v6():
     r = e.handle("show my notes"); check("notes: list", "call the bank" in r.text and "fridge" in r.text and "buy milk" in r.text, r.text)
     r = e.handle("search my notes for fridge"); check("notes: search", "fridge" in r.text and "bank" not in r.text, r.text)
     reminders._reset(); r = e.handle("show my notes"); check("notes: survive a restart", "call the bank" in r.text)
-    check("notes: 'add a note: ...' still goes to the v5 text-file notes", parse("add a note: call the bank").op == "append_note")
+    check("notes: 'add a note to <file>: ...' still appends to that text file; a plain 'add a note: ...' is a quick note", parse("add a note to notes.txt: call the bank").op == "append_note" and parse("add a note: call the bank").op == "quick_note")
     r = E().handle("remind me to stretch"); check("reminders: no time given -> asks (never guesses)", "didn't catch" in r.text.lower() or "when" in r.text.lower() or r.state == "error", r.text)
 
     # ================= 22. game & emulator launcher =================
@@ -1530,7 +1530,7 @@ def t_v6():
           ("dump everything about this rig into a text file please", '{"op":"pc_snapshot","params":{}}', "pc_snapshot"),
           ("my obs footage is a mess, please deal with it", '{"op":"capture_organize","params":{"what":"sort"}}', "capture_organize"),
           ("can i reach the storage box in the closet", '{"op":"net_drive_check","params":{}}', "net_drive_check"),
-          ("dont let me forget the dentist at 3", '{"op":"reminder","params":{"action":"add","text":"the dentist","at":"15:00"}}', "reminder"),
+          ("get me to the dentist thing at 3", '{"op":"reminder","params":{"action":"add","text":"the dentist","at":"15:00"}}', "reminder"),
           ("noodle this thought for me: ask jim about the invoice", '{"op":"quick_note","params":{"action":"add","text":"ask jim about the invoice"}}', "quick_note"),
           ("fire it up, ps2 time, gow", '{"op":"game_launch","params":{"name":"pcsx2","game":"god of war"}}', "game_launch"),
           ("which version is my graphics software", '{"op":"driver_inventory","params":{}}', "driver_inventory")]
@@ -1548,7 +1548,7 @@ def t_v6():
     extras.gather_why = sv[0]
     OL.reply = '{"op":"alerts","params":{"action":"on","gpu_temp":75}}'; e = eng.Engine(cl); r = e.handle("buzz me when the graphics card tops 75 degrees")
     check("llm-route: mapped alerts asks first (plan), then applies", r.pending and "ON" in r.text and "GPU 75 C" in r.text, r.text); e.handle("yes"); check("llm-route: alerts applied", cl["alerts"]["enabled"] is True and cl["alerts"]["gpu_temp"] == 75)
-    OL.reply = '{"op":"reminder","params":{"action":"add","text":"the dentist","at":"15:00"}}'; n0 = len(reminders.pending()); r = eng.Engine(cl).handle("dont let me forget the dentist at 3")
+    OL.reply = '{"op":"reminder","params":{"action":"add","text":"the dentist","at":"15:00"}}'; n0 = len(reminders.pending()); r = eng.Engine(cl).handle("get me to the dentist thing at 3")
     check("llm-route: mapped reminder (HH:MM, 24h) is stored", len(reminders.pending()) == n0 + 1 and "dentist" in r.text, r.text)
     OL.reply = '{"op":"quick_note","params":{"action":"add","text":"ask jim about the invoice"}}'; r = eng.Engine(cl).handle("noodle this thought for me: ask jim about the invoice")
     check("llm-route: mapped quick_note stored", "Noted" in r.text, r.text)
@@ -1567,10 +1567,156 @@ def t_v6():
     srv.shutdown()
 
 
+def t_v6fix():
+    """QA fix pass on v6 (e479a2a): one regression check per bug in the report."""
+    import datetime
+    from deskhelper import extras, reminders, fsops, paths, sysops
+    from deskhelper.config import load_config as _lc
+    home = tempfile.mkdtemp(prefix="dh_home7_")
+    os.environ["HOME"] = os.environ["USERPROFILE"] = home
+    os.environ["DESKHELPER_HOME"] = os.path.join(home, "dh_data"); os.makedirs(os.environ["DESKHELPER_HOME"])
+    reminders._reset()
+    docs, desk = os.path.join(home, "Documents"), os.path.join(home, "Desktop")
+    os.makedirs(docs); os.makedirs(desk)
+    appdir = os.path.join(home, "app"); os.makedirs(appdir)
+    c7 = dict(_lc(appdir), use_llm=False); c7["_app_dir"] = appdir
+    c7["library"] = dict(cfg["library"])
+    W = lambda n, s="hello", d=docs: open(os.path.join(d, n), "w").write(s)
+    for n, s in (("dup1.txt", "same"), ("lease.txt", "The lease says rent is due on the 1st."), ("recipe.txt", "flour and eggs"), ("rent_notice.txt", "Rent notice: pay now"),
+                 ("a.pdf", "x"), ("b.pdf", "y"), ("c.docx", "z"), ("t1.txt", "t"), ("t2.txt", "u")):
+        W(n, s)
+    E = lambda: eng.Engine(c7)
+    ops_of = lambda text: (lambda a: (a.op, a.params) if a else None)(parse(text))
+
+    # ---- HIGH 1: 'rename it' in a chain targets what the chain made, never the folder around it ----
+    e = E(); e.set_path(docs)
+    r = e.handle("make a folder called A then copy dup1.txt into it then rename it to first.txt")
+    check("fix1: chained rename plan names the copied file, not Documents", r.pending and "first.txt" in r.text and "Documents -> first" not in r.text, r.text)
+    r = e.handle("yes")
+    check("fix1: Documents is untouched; A/first.txt exists", os.path.isdir(docs) and os.path.isfile(os.path.join(docs, "A", "first.txt")) and os.path.isfile(os.path.join(docs, "dup1.txt"))
+          and not os.path.exists(os.path.join(home, "first.txt")), r.text + str(os.listdir(home)))
+    e = E(); e.set_path(docs); r = e.handle("make a folder called B then rename it to Bee")
+    check("fix1: 'make a folder then rename it' renames the new folder", r.pending and "Bee" in r.text); e.handle("yes")
+    check("fix1:   -> Bee exists, Documents still there", os.path.isdir(os.path.join(docs, "Bee")) and os.path.isdir(docs))
+    for sel, say in ((docs, "rename it to Stuff"), (desk, "rename this to Stuff"), (docs, "rename the folder to Stuff")):
+        e = E(); e.set_path(sel); r = e.handle(say)
+        check(f"fix1: never renames a main folder ({say!r} on {os.path.basename(sel)})", not r.pending and ("main folders" in r.text or "won't" in r.text) and os.path.isdir(sel), r.text)
+    e = E(); e.set_path(docs); r = e.handle("move this to the desktop"); check("fix1: never moves a main folder either", not r.pending and "main folders" in r.text, r.text)
+    try:
+        paths.check_not_protected(os.path.abspath(os.sep), "rename"); ok = False
+    except OpError:
+        ok = True
+    check("fix1: a drive root is protected", ok)
+
+    # ---- HIGH 2 + MED 3: honesty filter ----
+    for s in ("Your GPU driver is up to date and is the latest version.", "Your drivers are up to date.", "NVIDIA has a newer driver, but yours is the latest.", "I've set a reminder for 5pm.",
+              "I've turned on temp alerts for you.", "I'll restart your PC now.", "Yes, I did that.", "Sure! I'll remind you at noon.", "I have enabled the rolling log.", "Your BIOS is current version."):
+        out, n = llm.honest(s)
+        check(f"fix2/3: filter drops {s!r}", n >= 1, out)
+    for s in ("Paris is the capital of France.", "I can't tell whether your drivers are up to date.", "Hello! What can I do for you?"):
+        check(f"fix2/3: filter keeps {s!r}", llm.honest(s)[1] == 0)
+
+    # ---- MED 4/5/6: destinations, selection, bare file names ----
+    e = E(); e.set_path(docs); r = e.handle("copy lease.txt to the desktop")
+    check("fix4: 'copy lease.txt to the desktop' with a folder selected plans a copy from that folder", r.pending and "lease.txt" in r.text and "Desktop" in r.text, r.text)
+    e.handle("yes")
+    check("fix4:   -> copied to Desktop, original kept", os.path.isfile(os.path.join(desk, "lease.txt")) and os.path.isfile(os.path.join(docs, "lease.txt")))
+    check("fix5: the selection stays on Documents after a copy", os.path.normcase(e.path) == os.path.normcase(docs), str(e.path))
+    r = e.handle("move recipe.txt to the desktop"); e.handle("yes")
+    check("fix4: move recipe.txt to the desktop works too", os.path.isfile(os.path.join(desk, "recipe.txt")) and not os.path.exists(os.path.join(docs, "recipe.txt")), r.text)
+    check("fix5:   -> selection still Documents after a move of a different item", os.path.normcase(e.path) == os.path.normcase(docs))
+    r = e.handle("read rent_notice.txt"); check("fix6: 'read <file>' inside a selected folder reads the file", "folder" not in r.text.lower().split("\n")[0] and "Rent notice" in r.text or "pay now" in r.text.lower(), r.text)
+    r = e.handle("file hash of lease.txt"); check("fix6: 'file hash of lease.txt' hashes only that file", "lease.txt" in r.text and "dup1.txt" not in r.text and "t1.txt" not in r.text, r.text)
+    r = e.handle("read the lease"); check("fix6: 'read the lease' picks the file named like that", "lease" in r.text.lower() and "rent" in r.text.lower(), r.text)
+    check("fix6: the selection is the folder afterwards", os.path.normcase(e.path) == os.path.normcase(docs))
+
+    # ---- MED 7: multi-step make-folder-and-move, 'a folder called X' ----
+    e = E(); e.set_path(docs); r = e.handle("make a folder called Taxes and move the pdfs and docx into it")
+    check("fix7: make folder + move pdfs and docx = 2 steps, 3 files", r.pending and "Make a new folder" in r.text and "Move 3 item(s)" in r.text, r.text)
+    e.handle("yes")
+    check("fix7:   -> files landed in Documents/Taxes", sorted(os.listdir(os.path.join(docs, "Taxes"))) == ["a.pdf", "b.pdf", "c.docx"], str(os.listdir(docs)))
+    e = E(); e.set_path(docs); r = e.handle("move the txt files to a folder called Text")
+    check("fix7: 'a folder called Text' is named Text", r.pending and "folder called" not in r.text.lower().replace("creates folder", "") and os.sep + "Text" in r.text, r.text)
+    a = parse("move the txt files to a folder called Text"); check("fix7:   parsed dest is 'Text'", a and a.params["dest"] == "Text", repr(a))
+
+    # ---- MED 8: shutdown timing ----
+    a = parse("power off the computer in 5 minutes"); check("fix8: 'in 5 minutes' = 300 s", a and a.op == "shutdown_pc" and a.params.get("delay") == 300, repr(a))
+    a = parse("shut down the pc in 2 hours"); check("fix8: 'in 2 hours' = 7200 s", a and a.params.get("delay") == 7200, repr(a))
+    r = E().handle("shut down in 5 minutes"); check("fix8: plan says 5 min", r.pending and "5 min" in r.text, r.text)
+    exe = os.path.join(home, "pcsx2.exe"); open(exe, "w").write("x"); gd = os.path.join(home, "games"); os.makedirs(gd); open(os.path.join(gd, "God of War.iso"), "w").write("x")
+    cg = dict(c7, games={"controller_check": False, "emulators": {"pcsx2": {"exe": exe, "args": ["{game}"], "games_dir": gd}}, "list": {}})
+    extras.register(cg)
+    r = eng.Engine(cg).handle("launch pcsx2 with god of war and then shut down when done")
+    check("fix8: shutdown-after on a game launch is refused with a reason (no 60 s timer)", not r.pending and "can't tell when" in r.text, r.text)
+    open(os.path.join(gd, "Gran Turismo 4.iso"), "w").write("x")
+    check("fix15: acronym game name 'gt4' finds Gran Turismo 4", os.path.basename(extras.find_game_file(gd, "gt4")) == "Gran Turismo 4.iso")
+    extras.register(c7)
+
+    # ---- MED 9: status vs command ----
+    a = parse("turn temp alerts on pls"); check("fix9: 'turn temp alerts on pls' turns them on", a and a.op == "alerts" and a.params.get("action") == "on", repr(a))
+    a = parse("is the rolling log on?"); check("fix9: 'is the rolling log on?' is a status read", a and a.op == "rolling_log" and a.params["action"] == "status", repr(a))
+    r = E().handle("is the rolling log on?"); check("fix9:   -> answers at once, changes nothing", not r.pending and "rolling log is" in r.text.lower(), r.text)
+    a = parse("are temp alerts on?"); check("fix9: 'are temp alerts on?' is status", a and a.params.get("action") == "status", repr(a))
+    a = parse("turn on the rolling log"); check("fix9: 'turn on the rolling log' still turns it on", a and a.params["action"] == "on")
+    a = parse("stop the rolling log pls"); check("fix9: 'stop the rolling log pls' is off", a and a.params["action"] == "off")
+
+    # ---- MED 10: reminders ----
+    r = E().handle("remind me to stretch"); check("fix10: 'remind me to stretch' asks when (no fix_aspect)", not r.pending and "When" in r.text, r.text)
+    for text, hhmm, what in (("remind me 5pm laundry", "17:00", "laundry"), ("rmind me at 5pm to call mom", "17:00", "call mom"), ("remind me at like five thirty to eat", ":30", "eat"),
+                             ("remind me at noon to call the bank", "12:00", "call the bank"), ("remind me at 5:15pm to stretch", "17:15", "stretch")):
+        a = parse(text); check(f"fix10: {text!r}", a and a.op == "reminder" and a.params.get("at", "").endswith(hhmm) and a.params["text"] == what, repr(a))
+    a = parse("remind me on friday at noon to call the bank"); d = datetime.datetime.strptime(a.params["at"], "%Y-%m-%d %H:%M") if a and a.params.get("at") else None
+    check("fix10: 'on friday at noon' = next Friday 12:00", d and d.weekday() == 4 and d.hour == 12 and d > datetime.datetime.now() and a.params["text"] == "call the bank", repr(a))
+    a = parse("remind me in an hour to stretch"); check("fix10: 'in an hour' = 3600 s", a and a.params.get("seconds") == 3600 and a.params["text"] == "stretch", repr(a))
+    e = E(); n0 = len(reminders.pending()); e.handle("remind me at 6pm to water plants"); r = e.handle("remind me at 6pm to water plants")
+    check("fix10: the same reminder twice is stored once", len(reminders.pending()) == n0 + 1 and "already" in r.text, r.text)
+
+    # ---- MED 11: one notes store ----
+    e = E()
+    for say, want in (("note: buy milk", "buy milk"), ("make a note that the wifi is on the fridge", "the wifi is on the fridge"), ("write this down: call dad", "call dad"),
+                      ("quick note: pay rent", "pay rent"), ("jot down eggs", "eggs"), ("add a note: second thing", "second thing")):
+        r = e.handle(say); check(f"fix11: {say!r} stores {want!r}", not r.pending and want in r.text and "Noted" in r.text, r.text)
+    r = e.handle("show my notes"); check("fix11: 'show my notes' lists all of them", all(w in r.text for w in ("buy milk", "wifi", "call dad", "pay rent", "eggs", "second thing")), r.text)
+    for say in ("quick note:", "note:", "write this down"):
+        r = e.handle(say); check(f"fix11: empty {say!r} is refused", "What should the note say" in r.text, r.text)
+    check("fix11: nothing empty was stored", all(n["text"].strip() and n["text"].strip(": ") for n in reminders.notes(limit=50)))
+    r = e.handle("search notes"); check("fix11: 'search notes' without a term lists them", "buy milk" in r.text, r.text)
+    r = e.handle("search my notes for milk"); check("fix11: search with a term", "buy milk" in r.text and "eggs" not in r.text, r.text)
+    check("fix11: 'note: x' is never a Documents text-file append", not os.path.exists(os.path.join(docs, "Sparky Notes.txt")))
+
+    # ---- MED 12: alerts phrasing ----
+    for text, act in (("alerts on", "on"), ("stop alerts", "off"), ("temp alertz on", "on"), ("notify me when temps are high", "on"), ("warn me when my gpu gets hot", "on"),
+                      ("alerts", "status"), ("are alerts on", "status"), ("turn off temp alerts", "off")):
+        a = parse(text); check(f"fix12: {text!r} -> alerts {act}", a and a.op == "alerts" and a.params.get("action") == act, repr(a))
+    a = parse("set gpu alert to 75"); check("fix12: 'set gpu alert to 75' sets the limit", a and a.op == "alerts" and a.params.get("gpu_temp") == 75, repr(a))
+
+    # ---- MED 13: crashes ----
+    for text in ("any crashes", "pc crashed again whats up", "did my pc bsod", "any bsods lately?"):
+        a = parse(text); check(f"fix13: {text!r} -> crash_explain", a and a.op == "crash_explain", repr(a))
+
+    # ---- LOW ----
+    for text in ("hello", "thanks", "update my gpu driver", "do i need to update my drivers", "delete lease.txt", "blorp"):
+        r = E().handle(text); check(f"fix14: {text!r} gets a short reply, not the video-example dump", len(r.text) < 330 and "crop to 1:1" not in r.text and "slow to half" not in r.text, r.text)
+    check("fix14: update-driver and delete are honest refusals", "don't install" in E().handle("update my gpu driver").text and "never delete" in E().handle("delete lease.txt").text)
+    check("fix15: 'pc slow??' is the why-slow answer", ops_of("pc slow??") and ops_of("pc slow??")[0] == "why_slow", str(ops_of("pc slow??")))
+    check("fix15: 'chromcast check' is the chromecast check", ops_of("chromcast check") and ops_of("chromcast check")[0] == "cast_check", str(ops_of("chromcast check")))
+    check("fix15: 'organize my capures' (typo) is the capture organizer", ops_of("organize my capures") and ops_of("organize my capures")[0] == "capture_organize")
+    e = E(); e.set_path(docs); e.handle("rotate this"); r = e.handle("nvm")
+    check("fix15: 'nvm' is a decline", "Okay" in r.text and not r.pending, r.text)
+    e = E(); e.set_path(docs); e.handle("copy lease.txt to the desktop"); r = e.handle("nvm"); check("fix15: 'nvm' cancels a waiting plan", "cancelled" in r.text.lower() and not e.pending, r.text)
+    os.makedirs(os.path.join(docs, "Money")); W("tax_return.txt", "nothing", os.path.join(docs, "Money"))
+    hits, *_ = fsops.search([docs], "taxes", content=False); check("fix15: 'taxes' finds 'tax_return.txt'", any("tax_return" in h[1] for h in hits), str(hits))
+    dd = os.path.join(docs, "Dups"); os.makedirs(dd); W("x1.txt", "same text", dd); W("x2.txt", "same text", dd)
+    e = E(); e.set_path(dd); r = e.handle("delete the duplicates")
+    check("fix15: 'delete the duplicates' says nothing is deleted", r.pending and "never delete" in r.text, r.text)
+    a = parse("copy lease.txt to F:\\x"); check("fix6: explicit destination path still parses", a and a.op == "copy")
+
+
 if __name__ == "__main__":
     if not find_tool("ffmpeg", cfg):
         print("ffmpeg not found"); sys.exit(2)
-    for fn in (t_video, t_audio, t_image, t_batch_naming, t_library, t_jellyfin, t_llm, t_engine, t_regress, t_tools, t_sprite_dictation, t_v5, t_v6):
+    only = os.environ.get('ONLY')
+    for fn in [f for f in (t_video, t_audio, t_image, t_batch_naming, t_library, t_jellyfin, t_llm, t_engine, t_regress, t_tools, t_sprite_dictation, t_v5, t_v6, t_v6fix) if not only or f.__name__ == only]:
         try:
             fn()
         except Exception as ex:

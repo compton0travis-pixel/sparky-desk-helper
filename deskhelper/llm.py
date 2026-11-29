@@ -28,10 +28,17 @@ CLAIM = re.compile(
     r"|\bi(?:'ll|\s+will|\s+can\s+now)\s+(?:go\s+ahead\s+and\s+)?(?:create|save|move|copy|rename|delete|remove|open|write|organi[sz]e|sort|make|send|install|launch|start|set up|schedule|export|take|do|handle|transcribe|download|clean)\b"
     r"|\bi(?:'m|\s+am)\s+(?:now\s+)?(?:" + _ING + r")\b"
     r"|\b(?:has|have|is|are|should be|will be|was|were)\s+(?:now\s+|already\s+)?(?:been\s+)?(?:saved|created|moved|copied|renamed|deleted|opened|written|on your desktop|in your (?:desktop|documents|downloads|folder))\b"
+    r"|\bi(?:'ve|\s+have|\s+had)?\s+(?:just\s+|now\s+|already\s+|successfully\s+)?(?:set|turned|switched|enabled|disabled|added|noted|updated|fixed|changed|ran|run|checked|rebooted|stored|logged|recorded|killed|closed|cancell?ed|cleared|put|scanned|restored|reset|paused|stopped|muted|configured|applied|installed)\b"
+    r"|\bi(?:'ll|\s+will|\s+shall)\s+(?:go\s+ahead\s+and\s+|now\s+|just\s+)?(?:restart|reboot|shut|turn|switch|enable|disable|set|add|remind|update|fix|change|run|check|close|kill|clear|cancel|note|log|record|scan|reset|pause|stop|mute|configure|apply|ping|alert|notify|let you know|tell you when|watch|monitor|keep an eye)\b"
+    r"|\byes,?\s+i\s+(?:did|have|do|already|just)\b|\bi\s+(?:did|have)\s+(?:that|it|so)\b|\bi\s+already\s+(?:did|have|took|ran|set)\b"
     r"|\bhere(?:'s|\s+is)\s+your\s+(?:file|transcript|document|copy)\b|\bon your desktop\b|\bonce you(?:'ve|\s+have)?\s+finished\b|\ball set\b|\b(?:done|finished)\s*[.!]",
     re.I)
 CAN_LIE = re.compile(
     r"\b(?:i\s+can|i'm\s+able\s+to|i\s+am\s+able\s+to|i\s+will\s+be\s+able\s+to|yes,?\s+i\s+can)\b.*?\b(?:delete|erase|overwrite|format|install|uninstall|browse|search the web|go online|access the internet|email|download|registry|change (?:your )?(?:system )?settings|take (?:a )?screenshots?|watch your screen)\b", re.I)
+DRIVER_CLAIM = re.compile(
+    r"\b(?:drivers?|firmware|bios|gpu|graphics|nvidia|amd|intel|windows|software)\b[^.!?\n]*?\b(?:up[- ]to[- ]date|up2date|(?:the )?latest|newest|most recent|fully updated|current version|no (?:newer|updates?))\b"
+    r"|\b(?:up[- ]to[- ]date|(?:the )?latest|newest|most recent)\b[^.!?\n]*?\b(?:drivers?|firmware|bios)\b", re.I)
+_CANT = re.compile(r"\b(?:can'?t|cannot|can not|don'?t|do not|unable|not able|won'?t|no way to|i have no)\b", re.I)
 HONEST_FALLBACK = ("I can't do that from chat. I only act through my tools, and each one shows you a plan first, so nothing happens unless you see it and say yes. "
                    "Ask for it directly (for example 'save our chat to my desktop'), or type help to see what I can really do.")
 
@@ -42,7 +49,7 @@ def honest(reply):
     parts = re.split(r"(?<=[.!?])\s+|\n+", str(reply).strip())
     keep, dropped = [], 0
     for sent in parts:
-        if sent and (CLAIM.search(sent) or CAN_LIE.search(sent)):
+        if sent and (CLAIM.search(sent) or CAN_LIE.search(sent) or (DRIVER_CLAIM.search(sent) and not _CANT.search(sent))):
             dropped += 1
         elif sent:
             keep.append(sent)

@@ -91,6 +91,9 @@ def add(text, due, kind="reminder", now=None):
             raise OpError(f"That's a lot of reminders and timers already ({MAX_PENDING}). Say 'show my reminders' and cancel one first.")
         if due <= now:
             raise OpError("That time has already passed.")
+        for i in d["items"]:       # the same reminder twice in a row is one reminder
+            if i.get("status") == "pending" and i["text"].strip().lower() == (text or "Time's up!")[:120].strip().lower() and abs(i["due"] - float(due)) < 90:
+                return dict(i, dup=True)
         item = {"id": d["next_id"], "text": (text or "Time's up!")[:120], "due": float(due), "created": now, "kind": kind, "status": "pending"}
         d["next_id"] += 1
         d["items"].append(item)
@@ -183,6 +186,7 @@ def notes_text(query=None):
         return f"I have no quick notes about '{query}'." if query else "You have no quick notes yet. Say 'quick note: call the bank'."
     lines = [f"- {datetime.datetime.fromtimestamp(n['t']):%b %d}: {n['text']}" for n in ns]
     return ("Quick notes" + (f" about '{query}'" if query else " (newest last)") + ":\n" + "\n".join(lines) + f"\n(Kept in {_path()}.)")
+
 
 
 # ---------------- time parsing (used by the rule parser) ----------------

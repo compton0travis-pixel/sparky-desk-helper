@@ -66,6 +66,9 @@ VOCAB = ["crop", "convert", "zoom", "slow", "slower", "speed", "resize", "rotate
 def _normalize(text):
     t = text.lower().strip().rstrip(".!?")
     t = t.replace("\u00bd", " half ").replace("\u00bc", " quarter ").replace("1/2 speed", "half speed").replace("1/4 speed", "quarter speed")
+    t = re.sub(r"\bchrome?\s?cas?t\b", "chromecast", t)
+    t = re.sub(r"\bcapt?ures?\b", "captures", t)
+    t = re.sub(r"\b(?:rmind|remnd|remid|remimd|reminde|rimind|remnid)\b", "remind", t)
     return " " + re.sub(r"\s+", " ", t) + " "
 
 
@@ -105,10 +108,17 @@ _SPLIT = re.compile(r"\s*(?:,|;|&|->|\band then\b|\bthen\b|\band\b|\bafter that\
 def parse_chain(text, kind=None):
     """'crop to 1:1 and convert to mp4' -> [Action, Action]. None unless 2+ parts each parse on their own."""
     parts = [p for p in _SPLIT.split(text.strip()) if p and p.strip()]
-    if len(parts) < 2 or len(parts) > 5:
+    if len(parts) < 2 or len(parts) > 7:
         return None
+    texts = []
+    for part in parts:             # 'move the pdfs and docx into it': the 'and' is inside one step, not between two
+        if texts and re.match(r"\s*(?:please )?(?:move|copy|put|back ?up)\b", texts[-1], re.I) and not re.search(r"\b(?:to|into|onto|in|inside)\s+\S", texts[-1], re.I) \
+                and re.search(r"\b(?:to|into|onto|in|inside)\s+\S", part, re.I) and not re.match(r"\s*(?:please )?(?:make|create|move|copy|rename|open|organi[sz]e|sort|zip|read|find|search|list|write|add|save|launch|crop|convert|trim)\b", part, re.I):
+            texts[-1] = texts[-1] + " and " + part
+        else:
+            texts.append(part)
     acts, last_folder = [], None
-    for part in parts:
+    for part in texts:
         txt = part
         if last_folder and re.match(r"\s*(?:please )?(?:move|copy|put|drop|send|back ?up)\b", txt, re.I):
             txt = re.sub(r"\b(?:it|there|that folder|the new folder|the folder|that)\s*$", '"' + last_folder.replace("\\", "\\\\") + '"', txt, flags=re.I)
@@ -116,7 +126,7 @@ def parse_chain(text, kind=None):
         acts.append(a)
         if a and a.op == "make_folder":
             last_folder = a.params["path"]
-    if not all(acts):
+    if len(acts) < 2 or not all(acts):
         return None
     if all(a.op == "capture_organize" for a in acts):      # 'organize my captures and gather the shorts' is one job, not two
         return None
@@ -347,7 +357,10 @@ _DET = r"(?:the |my |a |an |this |that |our |your )?"
 
 
 def _o():
-    return re.sub(r"\s+", " ", _ORIG[0].strip()).strip(" .!?")
+    o = re.sub(r"\s+", " ", _ORIG[0].strip()).strip(" .!?")
+    o = re.sub(r"\bchrome?\s?cas?t\b", "chromecast", o, flags=re.I)
+    o = re.sub(r"\bcapt?ures?\b", "captures", o, flags=re.I)
+    return re.sub(r"\b(?:rmind|remnd|remid|remimd|reminde|rimind|remnid)\b", "remind", o, flags=re.I)
 
 
 def _clean_arg(x):
@@ -358,7 +371,7 @@ def _clean_arg(x):
 
 
 def _pronoun(x):
-    return not x or re.fullmatch(r"(?:this|that|it|these|those|them|the (?:file|folder|document|pdf|video|selected(?: file| folder)?)|(?:the )?current(?: file| folder)?|here)", x.strip(), re.I)
+    return not x or re.fullmatch(r"(?:this|that|it|these|those|them|(?:the )?(?:file|folder|directory|document|pdf|video)|the selected(?: file| folder)?|(?:the )?current(?: file| folder)?|here)", x.strip(), re.I)
 
 
 def _found():
@@ -375,8 +388,14 @@ def _parse_files(t, kind, A):
     # shutdown / abort
     if re.search(r"\b(abort|cancel|stop|undo)\b.*\bshut ?down\b|\bshut ?down\b.*\b(abort|cancel)\b|\bdon'?t shut ?down\b", ol):
         return A("abort_shutdown")
-    if re.search(r"\b(shut ?down|power off|turn off)\b (?:the |my )?(?:pc|computer|machine|system|laptop)\b(?! (?:monitor|screen))|\bshut ?down\b.*\bwhen\b.*\b(done|finished|complete)", ol) \
+    if re.search(r"\b(shut ?down|power off|turn off)\b (?:the |my )?(?:pc|computer|machine|system|laptop)\b(?! (?:monitor|screen))|\b(?:shut ?down|power off)\s+(?:in|after)\s+(?:about\s+)?(?:\d+|an?|half an?)\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)\b|\bshut ?down\b.*\bwhen\b.*\b(done|finished|complete)", ol) \
             and not re.search(r"\b(why|how|can you|do you|will)\b.*\?$", ol):
+        dm = re.search(r"\bin\s+(?:about\s+|around\s+)?(\d{1,4}|an?|half an?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b", ol)
+        if dm and not re.search(r"\bwhen\b", ol):
+            q = dm.group(1)
+            n = 0.5 if q.startswith("half") else (1 if q in ("a", "an") else int(q))
+            sec = int(n * (1 if dm.group(2).startswith("s") else 60 if dm.group(2).startswith("m") else 3600))
+            return A("shutdown_pc", delay=max(10, min(86400, sec)))
         return A("shutdown_pc")
     # transcript
     if re.search(r"\b(save|write|export|make|take|put|copy|dump)\b.*\b(transcript|conversation|chat( log| history)?)\b|\b(transcript|chat log)\b.*\b(save|desktop|file|txt)\b", ol):
@@ -389,11 +408,16 @@ def _parse_files(t, kind, A):
     if re.search(r"\bwhy (did|does|do|is|has|was|would)\b.*\b(my )?(pc|computer|machine|system|it)\b.*\b(crash\w*|restart\w*|reboot\w*|shut\w* (off|down)|power\w* off|turn\w* off|bsod|blue screen|freez\w*|die|died|dying)\b"
                  r"|\bwhat (caused|causes|made)\b.*\b(crash|restart|reboot|shut ?off|blue screen|bsod)\b|\bexplain\b.*\b(crash\w*|bsod|blue screen|shut ?offs?|power ?offs?)\b"
                  r"|\b(crash|power[- ]?off|shut ?off|bsod)\b.*\b(history|log|events?|reasons?|causes?|explain\w*)\b|\bkeeps? (crashing|restarting|rebooting|shutting (off|down)|turning off)\b"
-                 r"|\bwhat (happened|went wrong)\b.*\b(last night|crash|shut ?off|restart)\b", ol):
+                 r"|\bwhat (happened|went wrong)\b.*\b(last night|crash|shut ?off|restart)\b"
+                 r"|\b(any|recent|latest|did|has|have|had|were there)\b.*\b(crash\w*|bsods?|blue ?screens?|bluescreen\w*)\b(?!.*\b(?:game|app|program|photoshop|chrome|browser|obs)\b)"
+                 r"|\b(pc|computer|system|machine|laptop)\b.*\b(crashed|bsod\w*|blue ?screened|bluescreened)\b|^\s*(?:any )?crash(?:es)?\s*$", ol):
         m = re.search(r"\b(\d{1,3})\s*days?\b", ol)
         return A("crash_explain", **({"days": int(m.group(1))} if m else {}))
     if re.search(r"\b(rolling|background|running|continuous)\b.*\blog\w*\b|\blog (my )?(pc|cpu|gpu|temps?|temperatures?|load)\b|\blogging\b.*\b(pc|temps?|load)\b", ol) \
-            and re.search(r"\b(on|off|start|stop|enable|disable|turn|switch|begin|keep)\b", ol):
+            and re.search(r"\b(on|off|start|stop|enable|disable|turn|switch|begin|keep|status|running|enabled)\b", ol):
+        if (re.match(r"\s*(?:is|are|does|do|did|what|whats|what's|how|has|was|which)\b", ol) or ol.endswith("?") or _ORIG[0].strip().endswith("?")) \
+                and not re.search(r"\b(turn|switch|enable|disable|start|stop|begin|keep|please|pls|plz)\b", ol):
+            return A("rolling_log", action="status")      # a question about it is a read, never a change
         off = bool(re.search(r"\b(off|stop|disable|end|pause)\b", ol)) and not re.search(r"\bturn on\b|\bswitch on\b|\benable\b|\bstart\b", ol)
         return A("rolling_log", action="off" if off else "on")
     # chromecast playability
@@ -437,6 +461,7 @@ def _parse_files(t, kind, A):
     if m:
         verb = m.group("v").lower()
         src, dest = _clean_arg(m.group("s")), _clean_arg(m.group("d"))
+        dest = re.sub(r"^(?:new )?(?:folder|directory)\s+(?:called|named|titled|labell?ed)\s+", "", dest, flags=re.I).strip("\"' ")
         if verb in ("put", "drop", "send") and m.group("pr").lower() == "to" and verb == "send":
             return None
         if dest and not _pronoun(dest) and not re.search(r"\b(jellyfin|tv|chromecast|youtube|email|clipboard)\b", ol):
@@ -465,6 +490,8 @@ def _parse_files(t, kind, A):
     m = re.search(r"\b(?:add|append|jot|write|make|take|save|put)\s+(?:down\s+)?(?:a\s+)?(?:quick\s+)?note\b(?:\s+to\s+(?P<f>.+?))?\s*(?::|-|saying|that says|to say|that|:)\s*(?P<t>.+)$|^note(?: to self)?\s*:\s*(?P<t2>.+)$", o, re.I)
     if m and (m.group("t") or m.group("t2")):
         f = _clean_arg(m.group("f")) if m.groupdict().get("f") else None
+        if not f:
+            return A("quick_note", action="add", text=(m.group("t") or m.group("t2")).strip()[:500])
         return A("append_note", text=(m.group("t") or m.group("t2")).strip(), **({"file": f} if f else {}))
     # organize by what's inside
     wants_org = re.search(r"\b(?:re-?)?(?:organi[sz]e|sort|categori[sz]e|tidy|group|label|catalog|classify)\w*\b|\bclean (?:up|out)\b", ol)
@@ -535,6 +562,64 @@ def _num_after(t, words, lo=20, hi=130):
     return None
 
 
+_NUMW = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+_MINW = {"fifteen": 15, "thirty": 30, "forty five": 45, "forty-five": 45, "fortyfive": 45, "ten": 10, "twenty": 20, "fifty": 50, "o'clock": 0, "oclock": 0, "oh five": 5}
+_WDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+_UNIT_AFTER = r"(?!\s*(?:minutes?|mins?|hours?|hrs?|seconds?|secs?|days?|times?|%|percent|degrees))"
+
+
+def _ampm(x):
+    return (x or "").lower().replace(".", "")[:2] or None
+
+
+def _clock_in(o):
+    """First clock time in the text -> (hour, minute, 'am'|'pm'|None, start, end), or None. Handles 5pm, 5:30, 'at 5', 'at like five thirty', noon."""
+    m = re.search(r"(?<![\d:.])(?:\b(?:at|by|around|@)\s*)?(?:like\s+)?(\d{1,2}):(\d{2})\s*(a\.?m\.?|p\.?m\.?)?(?![\d:])", o, re.I)
+    if m:
+        return int(m.group(1)), int(m.group(2)), _ampm(m.group(3)), m.start(), m.end()
+    m = re.search(r"(?<![\d:.])(?:\b(?:at|by|around|@)\s*)?(?:like\s+)?(\d{1,2})\s*(a\.?m\.?|p\.?m\.?)(?![a-z\d])", o, re.I)
+    if m:
+        return int(m.group(1)), 0, _ampm(m.group(2)), m.start(), m.end()
+    m = re.search(r"\b(?:at|by|around|@)\s*(?:like\s+)?(\d{1,2})(?![\d:])" + _UNIT_AFTER, o, re.I)
+    if m and 0 <= int(m.group(1)) <= 24:
+        return int(m.group(1)), 0, None, m.start(), m.end()
+    m = re.search(r"\b(?:at|by|around)\s*(?:like\s+)?(" + "|".join(_NUMW) + r")(?:[ -](fifteen|thirty|forty[ -]?five|ten|twenty|fifty|o'?clock|oh five))?\s*(a\.?m\.?|p\.?m\.?)?\b", o, re.I)
+    if m:
+        mm = _MINW.get((m.group(2) or "").lower().replace("  ", " "), 0) if m.group(2) else 0
+        return _NUMW[m.group(1).lower()], mm, _ampm(m.group(3)), m.start(), m.end()
+    m = re.search(r"\b(?:at |by |around )?(noon|midday|midnight)\b", o, re.I)
+    if m:
+        return 12, 0, ("am" if m.group(1).lower() == "midnight" else "pm"), m.start(), m.end()
+    return None
+
+
+def _weekday_in(ol):
+    m = re.search(r"\b(?:on |next |this )?(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?\b", ol)
+    return (_WDAYS[m.group(1)[:3]], m.group(0)) if m else None
+
+
+def _ORIG_WD(ol, wd):
+    return wd[1]
+
+
+_NOTE_LEAD = (r"(?:(?:make|take|add|write|save|put|jot|create|start)\s+(?:me\s+)?(?:a\s+|an\s+)?(?:quick\s+|new\s+)?note|quick note|note to self|note)")
+_NOTE_LOOSE = r"(?:(?:write|jot|note|put|type)\s+(?:this|that|it)\s+down|jot down|note down|write down|remember (?:that|to))"
+
+
+def _note_match(o):
+    """'note: x' / 'make a note that x' / 'quick note: x' / 'write this down: x' -> the note text, '' for an empty note, None if not a note."""
+    if re.match(r"\s*(?:show|list|search|find|what|read|open|see|view|delete|cancel)\b", o, re.I):
+        return None
+    m = re.match(r"\s*(?:please\s+|pls\s+)?" + _NOTE_LEAD + r"\b(?:\s*[:\-,]\s*|\s+(?:that|saying|says|to say)\b\s*[:\-,]?\s*|\s*$)(.*)$", o, re.I)
+    if m and not re.match(r"\s*(?:to|in|on|called|named|file)\b", m.group(1), re.I):
+        return m.group(1).strip(" .\"'")
+    m = re.match(r"\s*(?:please\s+)?" + _NOTE_LOOSE + r"\b\s*[:\-,]?\s*(.*)$", o, re.I)
+    if m:
+        txt = m.group(1).strip(" .\"'")
+        return "" if re.fullmatch(r"(?:this|that|it|me)?", txt.lower()) else txt
+    return None
+
+
 def _parse_v6(t, kind, A):
     from . import extras, reminders
     o = _o()
@@ -543,11 +628,15 @@ def _parse_v6(t, kind, A):
     if not re.search(_CRASHY, t) and (
             re.search(r"\bwhy\b.*\b(" + _PCW + r"|everything|game|games|it|fans?)\b.*\b" + _BAD + r"\b", t)
             or re.search(r"\b(?:is|are|feels?|keeps?|running|getting|so|too)\s+(?:my\s+)?(?:" + _PCW + r")\b.*\b" + _BAD + r"\b|\b" + _PCW + r"\b.*\b(?:is|feels|keeps|running|getting|so|too)\b.*\b" + _BAD + r"\b", t)
+            or re.search(r"^\s*(?:my\s+)?" + _PCW + r"\s+(?:is\s+|feels\s+|so\s+|too\s+|really\s+|very\s+)*" + _BAD + r"\b", t)
             or re.search(r"\bwhat'?s (slowing|heating|wrong with)\b.*\b" + _PCW + r"\b|\bwhy is everything (so )?slow\b|\bfans?\b.*\b(so loud|too loud|are loud|is loud|loud|noisy)\b", t)):
         return A("why_slow")
     # 2. temperature / fan alerts
-    if re.search(r"\b(temp(erature)?s?|fans?|heat|thermal|overheat\w*)\b.*\balerts?\b|\balerts?\b.*\b(temp(erature)?s?|fans?|heat|thermal|hot|overheat\w*)\b"
-                 r"|\balert me\b.*\b(hot|temp\w*|degrees|celsius|\d+ ?c\b|gpu|cpu|fan)", t):
+    _alw = r"(?:alerts?|alertz|alrts?|warnings?|notifications?|notifs?)"
+    _hotw = r"(?:temp\w*|fans?|heat\w*|thermal|overheat\w*|hot|cpu|gpu|graphics)"
+    _bare_alert = re.fullmatch(r"\s*(?:please |pls |plz |can you |could you )?(?:(?:turn|switch|set|put|stop|start|enable|disable|show|check|what|whats|what's|are|is|any)\s+)?(?:(?:my|the|temp\w*|sparky|on|off|any|are|is)\s+)*alerts?(?:\s+(?:on|off|status|please|pls|plz|enabled|running))*\s*", t)
+    if (re.search(r"\b" + _alw + r"\b", t) and re.search(r"\b" + _hotw + r"\b", t)) or _bare_alert \
+            or re.search(r"\b(?:warn|alert|notify|tell|ping|let)\s+me\b.*\b(?:when|if|whenever|once)\b.*(?:\btemps?\w*|\bhot\b|\bheat\w*|overheat\w*|\b(?:cpu|gpu|fans?|graphics)\b.*\b(?:hot|high|warm|\d+))", t):
         p = {}
         for key, words in (("cpu_temp", "cpu|processor"), ("gpu_temp", "gpu|graphics|video card")):
             v = _num_after(t, words)
@@ -566,12 +655,16 @@ def _parse_v6(t, kind, A):
         m = re.search(r"\b(?:every|cooldown|at most once every)\s+(\d{1,3})\s*(?:min|mins|minutes)\b", t)
         if m:
             p["cooldown_min"] = int(m.group(1))
-        if re.search(r"\b(turn off|disable|stop|switch off|no more|shut off|cancel)\b", t) and not re.search(r"\balert me\b", t):
+        asked = re.match(r"\s*(?:is|are|do|does|did|what|whats|what's|how|which|show|check|status|any)\b", t) or _ORIG[0].strip().endswith("?")
+        cmdv = re.search(r"\b(turn|switch|enable|disable|stop|start|activate|please|pls|plz|set|put)\b", t)
+        if asked and not cmdv and not any(k in p for k in ("cpu_temp", "gpu_temp", "fan_pct", "cooldown_min")):
+            p["action"] = "status"
+        elif re.search(r"\b(off|disable|disabled|stop|no more|cancel|silence|mute|kill)\b", t) and not re.search(r"\b(?:alert|warn|notify|tell|ping|let) me\b", t):
             p["action"] = "off"
-        elif re.search(r"\b(turn on|enable|start|switch on|activate|alert me)\b", t):
+        elif re.search(r"\b(on|enable|enabled|start|activate|alert me|warn me|notify me|tell me|let me know|ping me)\b", t):
             p["action"] = "on"
         elif not any(k in p for k in ("cpu_temp", "gpu_temp", "fan_pct", "cooldown_min")):
-            p["action"] = "status"
+            p["action"] = "status" if not re.search(r"\b(?:warn|alert|notify|tell|ping|let)\s+me\b", t) else "on"
         return A("alerts", **p)
     # 4. one-file PC snapshot
     if (re.search(r"\bsnapshot\b", t) and re.search(r"\b(pc|computer|system|machine|specs?|my|sparky)\b", t)) or \
@@ -619,36 +712,67 @@ def _parse_v6(t, kind, A):
                 return A("reminder", action="cancel")
             p["text"] = m.group(1)[:120]
         return A("reminder", **p)
-    if re.search(r"\b(remind me|set (?:a |an )?reminder|reminder)\b", t) and not re.search(r"\bin\s+(?:about\s+|around\s+|like\s+)?\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", t):
-        mc = re.search(r"\b(?:at|by|around|for)\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?![\d:])", o, re.I)
-        if mc and (mc.group(2) or mc.group(3) or re.search(r"\bat\s+\d", mc.group(0), re.I)):
-            ampm = (mc.group(3) or "").lower().replace(".", "")[:2] or None
-            day = "tomorrow" if re.search(r"\btomorrow\b", ol) else None
-            if re.search(r"\btonight\b", ol) and not ampm and 1 <= int(mc.group(1)) <= 11:
-                ampm = "pm"
+    nm = _note_match(o)
+    if nm is not None:
+        if not nm:
+            return None
+        return A("quick_note", action="add", text=nm[:500])
+    rem = re.search(r"\b(?:remind me|set (?:a |an )?(?:reminder|alarm)|reminder|don'?t let me forget)\b", t)
+    if rem and not re.search(r"\bin\s+(?:about\s+|around\s+|like\s+)?\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", t):
+        ck = _clock_in(o)
+        day = "tomorrow" if re.search(r"\btomorrow\b", ol) else None
+        wd = _weekday_in(ol)
+        rel = re.search(r"\bin\s+(a|an|half an?)\s+(hour|minute|min)\b", ol)
+        spans = []
+        due_at, seconds = None, None
+        if rel:
+            seconds = int((0.5 if rel.group(1).startswith("half") else 1) * (3600 if rel.group(2) == "hour" else 60))
+            spans.append(rel.span())
+        elif ck:
+            hh, mm, ampm, s0, e0 = ck
+            spans.append((s0, e0))
+            if not ampm:
+                if re.search(r"\b(tonight|this evening|in the evening|this afternoon|in the afternoon|at night)\b", ol) and 1 <= hh <= 11:
+                    ampm = "pm"
+                elif re.search(r"\b(in the morning|this morning)\b", ol) and 1 <= hh <= 11:
+                    ampm = "am"
             try:
-                due = reminders.resolve_clock(int(mc.group(1)), int(mc.group(2) or 0), ampm, day)
+                if wd is not None:
+                    import datetime as _dt
+                    now = _dt.datetime.now()
+                    ah = hh if ampm else (hh + 12 if (1 <= hh <= 6 or hh == 12) else hh)
+                    if ampm:
+                        ah = hh % 12 + (12 if ampm == "pm" else 0)
+                    tgt = (now + _dt.timedelta(days=(wd[0] - now.weekday()) % 7)).replace(hour=ah % 24, minute=mm, second=0, microsecond=0)
+                    if tgt <= now:
+                        tgt += _dt.timedelta(days=7)
+                    due_at = tgt.strftime("%Y-%m-%d %H:%M")
+                else:
+                    due = reminders.resolve_clock(hh, mm, ampm, day)
+                    due_at = __import__("datetime").datetime.fromtimestamp(due).strftime("%Y-%m-%d %H:%M")
             except Exception:
                 return None
-            txt = o[:mc.start()] + " " + o[mc.end():]
-            txt = re.sub(r"\b(?:please |can you |could you )?(?:remind me|set (?:a |an )?reminder|reminder)\b|\b(?:tomorrow|today|tonight|this (?:morning|afternoon|evening))\b", " ", txt, flags=re.I)
-            txt = re.sub(r"^[\s:,\-]*(?:to|that|about)\s+", "", re.sub(r"\s+", " ", txt).strip(" :,-."), flags=re.I).strip(" :,-.")
-            at = __import__("datetime").datetime.fromtimestamp(due).strftime("%Y-%m-%d %H:%M")
-            return A("reminder", action="add", at=at, **({"text": txt[:120]} if txt else {"text": "Reminder"}))
-    # 19. quick notes (JSON). 'add a note: ...' still goes to the Sparky Notes text file (v5).
-    m = re.search(r"(?:^|\b)(?:quick note|note to self)(?: that| saying| says)?\s*[:,\-]?\s*(.+)$|\bjot (?:this |that )?down\b\s*[:,\-]?\s*(.+)$|^\s*remember (?:that|to)\s+(.+)$", o, re.I)
-    if m and not re.search(r"^\s*(show|list|search|find|what)\b", o, re.I):
-        txt = next(g for g in m.groups() if g).strip(" .")
-        if re.fullmatch(r"(?:me )?(?:please)?", txt.lower()):
-            return None
-        return A("quick_note", action="add", text=txt[:500])
-    if re.search(r"\b(show|list|what are|see|read|open|give me)\b.*\b(my )?(quick )?notes\b", t) and not re.search(r"\b(file|txt|document|folder|desktop|documents)\b", t) and not _found():
-        m = re.search(r"\b(?:notes?)\s+(?:about|on|for)\s+(.+)$", ol)
-        return A("quick_note", action="search", query=m.group(1)[:80]) if m else A("quick_note", action="list")
-    if re.search(r"\b(search|find|look)\b.*\b(my |quick )notes\b", t):
+        txt = o
+        for s0, e0 in sorted(spans, reverse=True):
+            txt = txt[:s0] + " " + txt[e0:]
+        if wd is not None and (due_at or seconds):
+            txt = re.sub(r"\b(?:on |next |this )?" + re.escape(_ORIG_WD(ol, wd)) + r"\b", " ", txt, flags=re.I)
+        txt = re.sub(r"\b(?:please |pls |can you |could you )?(?:remind me|set (?:a |an )?(?:reminder|alarm)|reminder|don'?t let me forget)\b|\b(?:tomorrow|today|tonight|this (?:morning|afternoon|evening)|in the (?:morning|afternoon|evening))\b|\b(?:please|pls|plz)\b", " ", txt, flags=re.I)
+        txt = re.sub(r"\s+(?:at|by|around|on|for)\s*$", "", re.sub(r"\s+", " ", txt).strip(" :,-."), flags=re.I)
+        txt = re.sub(r"^[\s:,\-]*(?:to|that|about|of)\s+", "", txt, flags=re.I).strip(" :,-.")
+        p = {"action": "add", "text": (txt or "Reminder")[:120]}
+        if due_at:
+            p["at"] = due_at
+        elif seconds:
+            p["seconds"] = seconds
+        return A("reminder", **p)         # no time given: the runner answers 'When?' instead of guessing
+    if re.search(r"\b(search|find|look)\b.*\b(?:my |quick |the )?notes\b", t) and not re.search(r"\b(file|txt|document|folder|desktop|documents)\b", t):
         m = re.search(r"\bnotes?\s+(?:for|about|on)\s+(.+)$|\b(?:for|about)\s+(.+?)\s+in (?:my )?(?:quick )?notes\b", ol)
         q = next((g for g in m.groups() if g), None) if m else None
         return A("quick_note", action="search", query=q[:80]) if q else A("quick_note", action="list")
+    if re.search(r"\b(show|list|what are|see|read|open|give me|view)\b.*\b(my |the )?(quick )?notes\b|^\s*(my )?(quick )?notes\s*$", t) and not re.search(r"\b(file|txt|document|folder|desktop|documents)\b", t) and not _found():
+        m = re.search(r"\b(?:notes?)\s+(?:about|on|for)\s+(.+)$", ol)
+        return A("quick_note", action="search", query=m.group(1)[:80]) if m else A("quick_note", action="list")
     # 22. game & emulator launcher (names come from config + built-in emulator names)
     emus, games = extras.known_names()
     known = emus | games

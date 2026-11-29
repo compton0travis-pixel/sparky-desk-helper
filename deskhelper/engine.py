@@ -12,14 +12,21 @@ from .parser import parse, parse_chain
 from .runner import build_jobs, run_job
 
 YES = {"yes", "y", "ok", "okay", "run", "run it", "go", "do it", "yep", "yeah", "sure", "confirm", "go ahead"}
-NO = {"no", "n", "cancel", "stop", "nope", "never mind", "nevermind", "abort"}
+NO = {"no", "n", "nvm", "cancel", "stop", "nope", "never mind", "nevermind", "abort"}
 YES_RE = re.compile(r"^(?:yes|yeah|yep|yup|sure|ok|okay|go|do it|run it|run|proceed|confirm|go ahead|go for it|sounds good|looks good|that works|please do)\b[\s,!.]*(?:please|now|do it|go ahead|run it|thanks|thank you|sparky)?[\s!.]*$", re.I)
-DECLINE_RE = re.compile(r"^(?:no|nope|nah|n|cancel|stop|abort|skip|never ?mind|forget (?:it|that)|don'?t|do not|not (?:now|that|yet|like that)|wrong|"
+DECLINE_RE = re.compile(r"^(?:no|nope|nah|n|nvm|nm|cancel|stop|abort|skip|never ?mind|forget (?:it|that)|don'?t|do not|not (?:now|that|yet|like that)|wrong|"
                         r"i don'?t (?:need|want|think)|that'?s (?:not|wrong)|no thanks|no thank you|hold on|wait|scratch that)\b", re.I)
-HINT = "I didn't catch that. Try something like 'crop to 1:1' or 'slow to half speed', or type help."
+HINT = "I didn't catch that. You can type help to see what I can do."
 
 
 _ABOUT_V6 = re.compile(r"\b(reminders?|timers?|alerts?|notes?)\b")      # 'cancel reminder 2' / 'stop temp alerts' are commands, not a decline
+
+
+def _src_hit_list(t, found=None):
+    """Typed paths that are not destinations: 'to the desktop' / 'into F:\\x' never become the new selection."""
+    found = paths.find_paths(t) if found is None else found
+    return [f for f in found if not re.search(r"\b(to|into|onto)\s+(?:the |my )?$", t[:f[2]], re.I)
+            and not re.match(r"(?:to|into|onto)\s", t[f[2]:f[3]], re.I)]
 
 
 def _miss(cfg, text, pending=False, plan_id=0, err=None):
@@ -244,7 +251,39 @@ class Engine:
             return t[:m.start()].strip(" ,;"), True
         return t, False
 
+    def _bare_file(self, t):
+        """'read rent.pdf' / 'copy lease.txt to the desktop' with a folder (or a file in it) selected: the file name alone means the
+        file of that name in that folder. -> full path or None."""
+        bd = os.path.dirname(self.path) if self.path and not os.path.isdir(self.path) else self.path
+        if not bd or not os.path.isdir(bd):
+            return None, False
+        toks = [m.group(1) or m.group(2) for m in re.finditer(r'"([^"]+)"|\'([^\']+)\'', t)] + re.split(r"\s+", t)
+        for tok in toks:
+            tok = tok.strip(" ,;:!?\"'()")
+            if re.fullmatch(r"[^\\/:*?\"<>|]+\.[A-Za-z0-9]{2,5}", tok):
+                p = os.path.join(bd, tok)
+                if os.path.isfile(p):
+                    return p, False
+        m = re.match(r"(?:please |can you |could you )?(?:read|summari[sz]e|open|hash|check)\s+(?:me )?(?:the |my )([a-z0-9 _\-]{3,40}?)\s*(?:file|doc|document|pdf)?\s*$", t.strip(" .?!"), re.I)
+        if m:                      # 'read the lease': one file whose name has that word in it
+            w = m.group(1).lower().strip()
+            hits = [e.path for e in os.scandir(bd) if e.is_file() and w in os.path.splitext(e.name)[0].lower().replace("_", " ")]
+            if len(hits) == 1:
+                return hits[0], True
+        return None, False
+
     def _handle(self, t, working=None):
+        bare, stem = (None, False) if _src_hit_list(t) else self._bare_file(t)
+        if bare and not re.match(r"\s*(?:help|chat\b|ask\b)", t, re.I):
+            saved = self.path
+            self.path = bare               # for this one request only; the selection afterwards is whatever it was
+            try:
+                return self._handle_core(t + " file" if stem and not t.lower().rstrip(" .?!").endswith(("file", "doc", "document", "pdf")) else t, working)
+            finally:
+                self.path = saved
+        return self._handle_core(t, working)
+
+    def _handle_core(self, t, working=None):
         low = t.lower().strip(" .!")
         mh = re.fullmatch(r"(?:help|tools|what can you do|what do you do|list tools|commands|\?)(?: (?:with|for|on|about))?\s*(.*)", low)
         if mh:
@@ -272,7 +311,7 @@ class Engine:
         # typed paths: quoted, C:\x, "F: drive", Desktop/Downloads... The first mention that isn't a destination becomes the current file/folder.
         stripped = t
         found = paths.find_paths(t)
-        src_hits = [f for f in found if not re.search(r"\b(to|into|onto)\s+(?:the |my )?$", t[:f[2]], re.I)]
+        src_hits = _src_hit_list(t, found)
         qm = re.search(r'"([^"]+)"|\'([^\']+)\'', t)
         if not src_hits and qm:
             cand = next(g for g in qm.groups() if g)
@@ -289,6 +328,12 @@ class Engine:
         cy = self._can_you(t, low)
         if cy:
             return cy
+        if re.fullmatch(r"(?:hi|hello|hey|yo|hiya|howdy|sup|good (?:morning|afternoon|evening))(?:,? (?:sparky|there))?", low):
+            return Reply("Hi! Drop a file or folder on me, or type help to see what I can do.", "idle")
+        if re.fullmatch(r"(?:thanks|thank you|thx|ty|thanks sparky|thank you sparky|cheers)(?: a lot| so much)?", low):
+            return Reply("You're welcome.", "happy")
+        if re.fullmatch(r"(?:please |pls )?(?:(?:make|take|add|write|save|jot|create) (?:me )?(?:a |an )?(?:quick |new )?note|quick note|note|note to self|write (?:this|that|it) down|jot (?:this |that |it )?down|note down)\s*[:\-,]?", low):
+            return Reply("What should the note say? Try 'note: call the bank'.", "error")
         actions = parse_chain(t, kind)
         action = actions[0] if actions else parse(t, kind)
         if action is None and stripped != t:
@@ -324,6 +369,9 @@ class Engine:
                 err = str(e)
                 userdata.log(f"llm: {t[:80]!r} -> {e}")
                 action = None
+        if action is None and (re.match(r"(?:please |pls |can you |could you )?(?:delete|erase|trash|wipe|shred|get rid of|remove)\b", low) or
+                               re.search(r"\b(?:update|upgrade|install|reinstall|flash|roll ?back)\b.*\b(?:drivers?|bios|firmware)\b|\b(?:drivers?|bios|firmware)\b.*\b(?:update|upgrade|install|reinstall|flash)\b", low)):
+            return Reply(next(m for rx, m in NEVER if re.search(rx, low)), "idle")
         if action is None:
             return _miss(self.cfg, t, pending=bool(self.pending), plan_id=self.plan_id, err=err)
         if action.op not in NO_FILE_OPS and not self.path:
@@ -340,6 +388,12 @@ class Engine:
         except OpError as e:
             return Reply(str(e) + (" (Your earlier plan is still waiting.)" if replaced else ""), "error",
                          pending=replaced, plan_id=self.plan_id)
+        if want_shutdown and any(j.action.op == "game_launch" for j in jobs):
+            return Reply("I can't tell when a game or emulator closes, so I won't shut down 'when it's done'. "
+                         "Launch it now, and later say 'shut down in 2 hours' (or 'shut down in 30 minutes') to set a delay yourself.", "error",
+                         pending=replaced, plan_id=self.plan_id)
+        if re.search(r"\b(delete|remove|erase|trash|get rid of)\b", low) and any(j.action.op == "move_duplicates" for j in jobs):
+            notes = ["I never delete anything. This moves the extra copies into a _duplicates folder instead, and you can delete that folder yourself."] + list(notes)
         self.pending = (jobs, notes)
         self.shutdown_after = want_shutdown
         self.plan_id += 1
@@ -423,7 +477,7 @@ class Engine:
         r = self._run_pending(progress)
         for j in jobs:                                   # keep following the selected file/folder if the plan renamed or moved it
             for s, d in getattr(j, "moves", []) or []:
-                if self.path and os.path.normcase(s) == os.path.normcase(self.path) and os.path.exists(d):
+                if getattr(getattr(j, "action", None), "op", "") != "copy" and self.path and os.path.normcase(s) == os.path.normcase(self.path) and os.path.exists(d):
                     self.path = d
         self.last_text = r.text.split("\n", 1)[-1] if "\n" in r.text else r.text
         if want and r.state in ("happy",) and "Cancelled" not in r.text and "failed" not in r.text.split("\n")[0]:

@@ -268,9 +268,9 @@ X = {
     "launch_app": ({"none"}, {"name": (S(60, None, "name"), True, None)}, "start a Windows tool or a Start Menu app by name"),
     "drive_usage": ({"none"}, {"path": (PATHP(), False, None)}, "free space on every drive; with a path, the biggest folders in it (read-only)"),
     "crash_explain": ({"none"}, {"days": (I(1, 365, "days"), False, 30)}, "explain recent crashes/power-offs from Event Viewer (read-only)"),
-    "rolling_log": ({"none"}, {"action": (E({"on", "off"}, "action"), True, None)}, "turn the light load/temperature log on or off (off by default)"),
+    "rolling_log": ({"none"}, {"action": (E({"on", "off", "status"}, "action"), True, None)}, "turn the light load/temperature log on or off (off by default)"),
     "cast_check": ({"none"}, {"path": (PATHP(), False, None)}, "will this video direct-play on a Chromecast Ultra? (ffprobe; read-only)"),
-    "shutdown_pc": ({"none"}, {"delay": (I(10, 600, "delay"), False, 60)}, "shut the PC down after a warning delay (needs confirmation)"),
+    "shutdown_pc": ({"none"}, {"delay": (I(10, 86400, "delay"), False, 60)}, "shut the PC down after a warning delay (needs confirmation)"),
     "abort_shutdown": ({"none"}, {}, "cancel a pending shutdown"),
 }
 SPEC.update(X)
@@ -313,7 +313,7 @@ TOOL_OPS |= set(X6)
 NO_FILE_OPS |= set(X6)
 READ_ONLY_OPS |= {"why_slow", "net_drive_check", "reminder", "quick_note", "driver_inventory"}
 MOVING_OPS |= {"capture_organize"}
-IMMEDIATE_EXTRA = {("alerts", "status")}      # an alerts status question is a read; changing the limits or on/off asks first
+IMMEDIATE_EXTRA = {("alerts", "status"), ("rolling_log", "status")}      # an alerts status question is a read; changing the limits or on/off asks first
 
 CATEGORIES = {
     "Video & Shorts": [("shorts", "make a short from 0:10-0:40"), ("frame", "grab a frame at 0:12"), ("mute", "remove the audio"),
@@ -448,7 +448,7 @@ def validate(obj, source="model"):
         raise ValidationError("end must be after start")
     if op == "gif" and "end" in params and params["end"] - params.get("start", 0) > 60:
         raise ValidationError("GIFs longer than 60 seconds get huge; pick a shorter range")
-    if op == "reminder" and params["action"] == "add" and "at" not in params and "seconds" not in params:
+    if op == "reminder" and params["action"] == "add" and "at" not in params and "seconds" not in params and source != "rules":
         raise ValidationError("a reminder needs a time: 'at' (HH:MM) or 'seconds'")
     if op == "quick_note" and params["action"] == "add" and "text" not in params:
         raise ValidationError("a quick note needs text")

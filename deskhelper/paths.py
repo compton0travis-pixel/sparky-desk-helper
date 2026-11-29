@@ -141,3 +141,20 @@ def check_safe(path, cfg=None, what="touch"):
 
 def pretty(p):
     return p.replace(home(), "~") if p.startswith(home()) and not IS_WIN else p
+
+
+def check_not_protected(path, what="change"):
+    """Never rename or move a user's own known folder (Documents, Desktop...), their home folder or a drive root."""
+    from .media import OpError
+    if not path:
+        return
+    n = os.path.normcase(os.path.normpath(str(path).rstrip("\\/") or str(path)))
+    if os.path.dirname(n) == n or re.fullmatch(r"[a-z]:\\?", n):
+        raise OpError(f"I won't {what} a whole drive.")
+    prot = {os.path.normcase(os.path.normpath(home()))}
+    for k in KNOWN:
+        kf = known_folder(k)
+        if kf:
+            prot.add(os.path.normcase(os.path.normpath(kf)))
+    if n in prot:
+        raise OpError(f"I won't {what} {os.path.basename(n) or n}: it's one of your main folders. Pick something inside it.")

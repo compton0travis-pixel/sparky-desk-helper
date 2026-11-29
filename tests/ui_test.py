@@ -31,7 +31,8 @@ def say_and_wait(text):
     app.entry.delete(0, "end"); app.entry.insert(0, text); app.send(); wait(lambda: not app.busy, 30); pump(0.2)
 
 # 1: bubble attaches to Sparky on first open (above and below), with a tail
-for ry, side in ((520, "above"), (40, "below")):
+RY = int(r.winfo_screenheight() * 0.6)      # low enough that the bubble fits above Sparky on any screen size
+for ry, side in ((RY, "above"), (40, "below")):
     app.close_bubble(); r.geometry(f"+600+{ry}"); pump(0.3)
     app.open_bubble(); pump(0.6)
     bx, by, bw, bh = app.bub.winfo_rootx(), app.bub.winfo_rooty(), app.bub.winfo_width(), app.bub.winfo_height()
@@ -41,7 +42,7 @@ for ry, side in ((520, "above"), (40, "below")):
     check(f"tail drawn {side}", (app.tail_bot if side == "above" else app.tail_top).winfo_ismapped())
     if side == "above":
         ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).save("/workspace/desk_helper_shots/ui_v2.png")
-r.geometry("+600+520"); app.close_bubble(); app.open_bubble(); pump(0.5)
+r.geometry(f"+600+{RY}"); app.close_bubble(); app.open_bubble(); pump(0.5)
 
 # 9: empty send, folder chip
 app.entry.delete(0, "end"); app.send()
@@ -58,8 +59,8 @@ check("old buttons removed when a new plan appears", len(app.live) == 1 and app.
 app.cancel_run(old); app.run_pending(old)
 check("old plan's Cancel/Run do nothing to the current plan", app.engine.pending is not None and not app.busy)
 say_and_wait("blorp")
-check("stray text while plan waits keeps the plan", app.engine.pending is not None and "still waiting" in chat_text())
-say_and_wait("cancel"); check("typed cancel drops waiting plan", app.engine.pending is None and len(app.live) == 0)
+check("stray text while a plan waits drops the plan (README: anything else cancels)", app.engine.pending is None and "Dropped the earlier plan" in chat_text())
+say_and_wait("rotate 90"); say_and_wait("cancel"); check("typed cancel drops waiting plan", app.engine.pending is None and len(app.live) == 0)
 
 # 3: cancel while running (typed) -> 'Cancelled', not a failure
 app.engine.set_path(long_); app._after_path()

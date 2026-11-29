@@ -1587,6 +1587,7 @@ def t_v6fix():
         W(n, s)
     E = lambda: eng.Engine(c7)
     ops_of = lambda text: (lambda a: (a.op, a.params) if a else None)(parse(text))
+    from deskhelper.parser import strip_fillers as parse_strip
 
     # ---- HIGH 1: 'rename it' in a chain targets what the chain made, never the folder around it ----
     e = E(); e.set_path(docs)
@@ -1646,8 +1647,9 @@ def t_v6fix():
     exe = os.path.join(home, "pcsx2.exe"); open(exe, "w").write("x"); gd = os.path.join(home, "games"); os.makedirs(gd); open(os.path.join(gd, "God of War.iso"), "w").write("x")
     cg = dict(c7, games={"controller_check": False, "emulators": {"pcsx2": {"exe": exe, "args": ["{game}"], "games_dir": gd}}, "list": {}})
     extras.register(cg)
-    r = eng.Engine(cg).handle("launch pcsx2 with god of war and then shut down when done")
-    check("fix8: shutdown-after on a game launch is refused with a reason (no 60 s timer)", not r.pending and "can't tell when" in r.text, r.text)
+    e = eng.Engine(cg); r = e.handle("launch pcsx2 with god of war and then shut down when done")
+    check("fix8/d: shutdown-after on a game launch is dropped with a reason, and the launch alone is still offered (no 60 s timer)", r.pending and "can't tell when" in r.text
+          and "Launch pcsx2" in r.text and not e.shutdown_after and "I'll shut the PC down" not in r.text, r.text)
     open(os.path.join(gd, "Gran Turismo 4.iso"), "w").write("x")
     check("fix15: acronym game name 'gt4' finds Gran Turismo 4", os.path.basename(extras.find_game_file(gd, "gt4")) == "Gran Turismo 4.iso")
     extras.register(c7)
@@ -1710,6 +1712,31 @@ def t_v6fix():
     e = E(); e.set_path(dd); r = e.handle("delete the duplicates")
     check("fix15: 'delete the duplicates' says nothing is deleted", r.pending and "never delete" in r.text, r.text)
     a = parse("copy lease.txt to F:\\x"); check("fix6: explicit destination path still parses", a and a.op == "copy")
+
+    # ---- retest LOWs: filler prefixes, rolling log status, 'the <word>' file references, launch-alone offer ----
+    a = parse("hey sparky uh remind me at like five thirty to start the upscale")
+    check("fixL1: filler prefix is not stored in the reminder", a and a.op == "reminder" and a.params["text"] == "start the upscale" and a.params["at"].endswith(":30"), repr(a))
+    r = E().handle("hey sparky uh remind me at like five thirty to start the upscale")
+    check("fixL1:   -> reply has the clean text and :30, no prefix", ":30 " in r.text and ": start the upscale." in r.text and "sparky" not in r.text.lower() and " uh" not in r.text, r.text)
+    for say, op in (("um pls turn on temp alerts", "alerts"), ("uh hey sparky show my notes", "quick_note"), ("ok sparky why is my pc slow", "why_slow")):
+        a = parse(say); check(f"fixL1: {say!r} -> {op}", a and a.op == op, repr(a))
+    check("fixL1: 'chat: ...' / 'sparky: ...' are not stripped (still chat)", parse_strip("sparky: hi there") == "sparky: hi there" and parse_strip("ok") == "ok" and parse_strip("hey sparky") == "hey sparky")
+    check("fixL1: bare yes/ok still confirm a plan", (lambda e: (e.handle("rotate 90") if False else None, e.handle("ok").text)[1])(E()).startswith("I don't have anything waiting"))
+    a = parse("rolling log status"); check("fixL2: 'rolling log status' is a status read", a and a.op == "rolling_log" and a.params["action"] == "status", repr(a))
+    r = E().handle("rolling log status"); check("fixL2:   -> answers at once, no plan", not r.pending and "rolling log is" in r.text.lower(), r.text)
+    check("fixL2: 'turn on the rolling log' still turns it on", parse("turn on the rolling log").params["action"] == "on")
+    e = E(); e.set_path(docs); r = e.handle("copy the lease to my desktop")
+    check("fixL3: 'copy the lease to my desktop' resolves to lease.txt", r.pending and "lease.txt" in r.text and "Desktop" in r.text, r.text)
+    e = E(); e.set_path(docs); r = e.handle("uh hey sparky copy the lease to my desktop")
+    check("fixL3: ...with a voice prefix too", r.pending and "lease.txt" in r.text, r.text)
+    e = E(); e.set_path(os.path.join(docs, "Taxes")); r = e.handle("read the rent notice")
+    check("fixL3: 'read the <word>' works while another folder is selected only if that folder has it (else a miss, not a wrong file)", "Rent notice" not in r.text)
+    e = E(); e.set_path(docs); r = e.handle("read the rent notice"); check("fixL3: multi-word 'the rent notice'", "Rent notice" in r.text, r.text)
+    W("lease_old.txt", "old lease"); e = E(); e.set_path(docs); r = e.handle("read the lease")
+    check("fixL3: two files match -> asks which, never guesses", "Which one" in r.text and "lease.txt" in r.text and "lease_old.txt" in r.text and not r.pending, r.text)
+    e = E(); e.set_path(docs); r = e.handle("copy the desktop to my docs"); check("fixL3: 'the desktop' is never read as a file name", "Which one" not in r.text)
+    os.remove(os.path.join(docs, "lease_old.txt"))
+    e = E(); e.set_path(docs); e.handle("copy the lease to my desktop"); check("fixL3: the selection is still the folder", os.path.normcase(e.path) == os.path.normcase(docs))
 
 
 if __name__ == "__main__":

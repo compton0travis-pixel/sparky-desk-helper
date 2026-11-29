@@ -88,8 +88,26 @@ def _fuzzy(t):
 _ORIG = [""]
 
 
+_FILL = re.compile(r"^\s*(?:(?:hey|hi|hello|ok|okay|yo)[ ,]+sparky|sparky|uh+|um+|er+m?|hmm+|like|so|well|pls|plz|please)(?=[\s,.:;!\-]|$)[\s,.:;!\-]*", re.I)
+_CHATP = re.compile(r"\s*(?:chat|ask|hey sparky|sparky)\s*[:,]\s*\S", re.I)
+
+
+def strip_fillers(text):
+    """Voice/filler prefixes ('hey sparky uh ...', 'um pls ...') are not part of the request. Never empties the text."""
+    s = str(text)
+    if _CHATP.match(s):
+        return s
+    for _ in range(6):
+        m = _FILL.match(s)
+        if not m or not s[m.end():].strip():
+            break
+        s = s[m.end():]
+    return s.strip()
+
+
 def parse(text, kind=None):
     """Return a validated Action, or None if the phrasing isn't understood."""
+    text = strip_fillers(text)
     _ORIG[0] = text
     t = _normalize(text)
     for cand in (t, _fuzzy(t)):
@@ -418,6 +436,8 @@ def _parse_files(t, kind, A):
         if (re.match(r"\s*(?:is|are|does|do|did|what|whats|what's|how|has|was|which)\b", ol) or ol.endswith("?") or _ORIG[0].strip().endswith("?")) \
                 and not re.search(r"\b(turn|switch|enable|disable|start|stop|begin|keep|please|pls|plz)\b", ol):
             return A("rolling_log", action="status")      # a question about it is a read, never a change
+        if re.search(r"\b(status|state|enabled|running)\b", ol) and not re.search(r"\b(turn|switch|enable|disable|start|stop|begin|keep|please|pls|plz)\b", ol):
+            return A("rolling_log", action="status")
         off = bool(re.search(r"\b(off|stop|disable|end|pause)\b", ol)) and not re.search(r"\bturn on\b|\bswitch on\b|\benable\b|\bstart\b", ol)
         return A("rolling_log", action="off" if off else "on")
     # chromecast playability

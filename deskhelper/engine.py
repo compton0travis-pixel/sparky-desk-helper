@@ -8,7 +8,7 @@ from . import extras, llm, paths, textread, userdata
 from .media import Cancelled, OpError, fmt_size, kind_of, probe
 from .ops import CATEGORIES, FS_OPS, IMMEDIATE_EXTRA, JF_OPS, NO_FILE_OPS, READ_ONLY_OPS, SPEC, TOOL_OPS
 from .ops import validate
-from .parser import parse, parse_chain
+from .parser import parse, parse_chain, strip_fillers
 from .runner import build_jobs, run_job
 
 YES = {"yes", "y", "ok", "okay", "run", "run it", "go", "do it", "yep", "yeah", "sure", "confirm", "go ahead"}
@@ -19,6 +19,8 @@ DECLINE_RE = re.compile(r"^(?:no|nope|nah|n|nvm|nm|cancel|stop|abort|skip|never 
 HINT = "I didn't catch that. You can type help to see what I can do."
 
 
+_NOT_FILE_WORDS = {"desktop", "downloads", "documents", "pictures", "videos", "music", "folder", "folders", "files", "pdfs", "pdf", "photos", "images", "videos", "docs",
+                   "selected", "current", "plan", "chat", "notes", "reminders", "log", "pc", "computer", "tv", "rolling log"}
 _ABOUT_V6 = re.compile(r"\b(reminders?|timers?|alerts?|notes?)\b")      # 'cancel reminder 2' / 'stop temp alerts' are commands, not a decline
 
 
@@ -251,6 +253,9 @@ class Engine:
             return t[:m.start()].strip(" ,;"), True
         return t, False
 
+    _bare_text = None
+    _bare_ambig = None
+
     def _bare_file(self, t):
         """'read rent.pdf' / 'copy lease.txt to the desktop' with a folder (or a file in it) selected: the file name alone means the
         file of that name in that folder. -> full path or None."""
@@ -264,21 +269,31 @@ class Engine:
                 p = os.path.join(bd, tok)
                 if os.path.isfile(p):
                     return p, False
-        m = re.match(r"(?:please |can you |could you )?(?:read|summari[sz]e|open|hash|check)\s+(?:me )?(?:the |my )([a-z0-9 _\-]{3,40}?)\s*(?:file|doc|document|pdf)?\s*$", t.strip(" .?!"), re.I)
-        if m:                      # 'read the lease': one file whose name has that word in it
-            w = m.group(1).lower().strip()
-            hits = [e.path for e in os.scandir(bd) if e.is_file() and w in os.path.splitext(e.name)[0].lower().replace("_", " ")]
+        m = re.match(r"(?:please |can you |could you )?(?:read|summari[sz]e|open|hash|check|copy|move|duplicate|rename|show me|file hash of|checksum of)\s+(?:me )?"
+                     r"(?P<ref>(?:the|my)\s+(?P<w>[a-z0-9][a-z0-9 _\-]{2,38}?))(?:\s+(?:file|doc|document|pdf))?(?=\s+(?:to|into|onto|in|as)\b|\s*$)", t.strip(" .?!"), re.I)
+        if m and m.group("w").lower().strip() not in _NOT_FILE_WORDS:        # 'read the lease': the one file whose name has that word in it
+            w = m.group("w").lower().strip()
+            hits = [e.path for e in os.scandir(bd) if e.is_file() and w in os.path.splitext(e.name)[0].lower().replace("_", " ").replace("-", " ")]
             if len(hits) == 1:
+                name = os.path.basename(hits[0])
+                s0 = t.lower().find(m.group("ref").lower())
+                self._bare_text = (t[:s0] + (f'"{name}"' if " " in name else name) + t[s0 + len(m.group("ref")):]) if s0 >= 0 else None
                 return hits[0], True
+            if len(hits) > 1:
+                self._bare_ambig = sorted(os.path.basename(h) for h in hits)[:6]
         return None, False
 
     def _handle(self, t, working=None):
+        t = strip_fillers(t)
+        self._bare_text = self._bare_ambig = None
         bare, stem = (None, False) if _src_hit_list(t) else self._bare_file(t)
+        if self._bare_ambig and not bare:
+            return Reply("Which one? " + "; ".join(self._bare_ambig) + ". Say the full file name.", "error")
         if bare and not re.match(r"\s*(?:help|chat\b|ask\b)", t, re.I):
             saved = self.path
             self.path = bare               # for this one request only; the selection afterwards is whatever it was
             try:
-                return self._handle_core(t + " file" if stem and not t.lower().rstrip(" .?!").endswith(("file", "doc", "document", "pdf")) else t, working)
+                return self._handle_core(self._bare_text or t, working)
             finally:
                 self.path = saved
         return self._handle_core(t, working)
@@ -389,9 +404,8 @@ class Engine:
             return Reply(str(e) + (" (Your earlier plan is still waiting.)" if replaced else ""), "error",
                          pending=replaced, plan_id=self.plan_id)
         if want_shutdown and any(j.action.op == "game_launch" for j in jobs):
-            return Reply("I can't tell when a game or emulator closes, so I won't shut down 'when it's done'. "
-                         "Launch it now, and later say 'shut down in 2 hours' (or 'shut down in 30 minutes') to set a delay yourself.", "error",
-                         pending=replaced, plan_id=self.plan_id)
+            want_shutdown = False
+            notes = ["I left out the shutdown: I can't tell when a game or emulator closes. Launch it now, and later say 'shut down in 2 hours' (or 30 minutes) to set a delay yourself."] + list(notes)
         if re.search(r"\b(delete|remove|erase|trash|get rid of)\b", low) and any(j.action.op == "move_duplicates" for j in jobs):
             notes = ["I never delete anything. This moves the extra copies into a _duplicates folder instead, and you can delete that folder yourself."] + list(notes)
         self.pending = (jobs, notes)
